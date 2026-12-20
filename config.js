@@ -23,7 +23,7 @@ export const config = {
   token: process.env.VK_TOKEN || '',
 
   // ID группы (без минуса)
-  groupId: Number(process.env.VK_GROUP_ID) || 236827296,
+  groupId: Number(process.env.VK_GROUP_ID) || 244372619,
 
   // Super-админы бота (через запятую)
   owners: (process.env.OWNERS || '820345193').split(',').map(Number),
