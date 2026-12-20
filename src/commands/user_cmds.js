@@ -251,7 +251,7 @@ const cmds = {
     const kb = api.keyboard([[{ label: 'НАСТРОИТЬ', command: 'setup', color: 'positive', type: 'callback' }]]);
     await ctx.reply(
       'Ваша конференция активирована. Админам присвоена роль главного администратора.<br>' +
-      '<br>Список команд: vk.cc/chn5E6',
+      '<br>Список команд: https://vk.ru/wazemanager',
       { keyboard: kb }
     );
     return true;
