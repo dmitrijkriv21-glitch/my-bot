@@ -38,7 +38,7 @@ export const config = {
   prefixes: ['!', '/', '+', '-'],
 
   // БД
-  dbPath: process.env.DATABASE_PATH || './bot.db',
+  dbPath: './bot.db',
 
   // LongPoll
   lpWait: 25,
