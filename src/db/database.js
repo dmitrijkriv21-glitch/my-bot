@@ -6,6 +6,12 @@ import { config } from '../../config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+function localSqlNow(date = new Date()) {
+  const d = date;
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
 class DB {
   constructor() {
     this.db = new Database(config.dbPath);
@@ -17,16 +23,25 @@ class DB {
   migrate() {
     const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
     this.db.exec(schema);
-    // Безопасная миграция для уже существующих БД
-    try {
-      const cols = this.db.prepare(`PRAGMA table_info(accounts)`).all();
-      if (!cols.find(c => c.name === 'chanse_kazino')) {
-        this.db.exec(`ALTER TABLE accounts ADD COLUMN chanse_kazino INTEGER NOT NULL DEFAULT 5`);
-        console.log('[DB] Миграция: добавлено поле accounts.chanse_kazino');
+    // Безопасные миграции для уже существующих БД
+    const addColumn = (table, column, def) => {
+      try {
+        const cols = this.db.prepare(`PRAGMA table_info(${table})`).all();
+        if (cols.length && !cols.find(c => c.name === column)) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+          console.log(`[DB] Миграция: добавлено поле ${table}.${column}`);
+        }
+      } catch (e) {
+        console.warn(`[DB] Миграция ${table}.${column}:`, e.message);
       }
-    } catch (e) {
-      console.warn('[DB] Миграция chanse_kazino:', e.message);
-    }
+    };
+    addColumn('accounts', 'chanse_kazino', 'INTEGER NOT NULL DEFAULT 5');
+    addColumn('accounts', 'bank', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn('accounts', 'bank_date', 'TEXT');
+    addColumn('peers', 'log_peer', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn('peers', 'captcha', 'INTEGER NOT NULL DEFAULT 0');
+    addColumn('warns', 'date_expire', 'TEXT');
+    addColumn('reports', 'category', "TEXT NOT NULL DEFAULT 'Общее'");
     console.log('[DB] Схема загружена');
   }
 
@@ -64,7 +79,12 @@ class DB {
   }
   member(peerId, userId) {
     this.memberReg(peerId, userId);
-    return this.get(`SELECT * FROM peer_members WHERE peer_id = @p AND user_id = @u`, { p: peerId, u: userId });
+    const m = this.get(`SELECT * FROM peer_members WHERE peer_id = @p AND user_id = @u`, { p: peerId, u: userId });
+    if (m?.mute && new Date(m.mute) <= new Date()) {
+      this.exec(`UPDATE peer_members SET mute = NULL WHERE peer_id = @p AND user_id = @u`, { p: peerId, u: userId });
+      m.mute = null;
+    }
+    return m;
   }
   setMember(peerId, userId, fields) {
     this.memberReg(peerId, userId);
@@ -116,13 +136,30 @@ class DB {
   }
 
   // ===== Warns =====
-  addWarn(peerId, userId, adminId, reason) {
-    this.exec(`INSERT INTO warns (peer_id, user_id, admin_id, reason) VALUES (@p, @u, @a, @r)`,
-      { p: peerId, u: userId, a: adminId, r: reason });
+  addWarn(peerId, userId, adminId, reason, days = 30) {
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    this.exec(`INSERT INTO warns (peer_id, user_id, admin_id, reason, date_add, date_expire) VALUES (@p, @u, @a, @r, @d, @e)`,
+      { p: peerId, u: userId, a: adminId, r: reason, d: localSqlNow(), e: localSqlNow(d) });
+  }
+  cleanExpiredWarns(peerId, userId) {
+    const now = localSqlNow();
+    const changed = this.exec(
+      `UPDATE warns SET deleted = 1 WHERE peer_id = @p AND user_id = @u AND deleted = 0 AND date_expire IS NOT NULL AND date_expire <= @now`,
+      { p: peerId, u: userId, now }
+    );
+    if (changed.changes > 0) {
+      const cnt = this.get(
+        `SELECT COUNT(*) as c FROM warns WHERE peer_id = @p AND user_id = @u AND deleted = 0 AND (date_expire IS NULL OR date_expire > @now)`,
+        { p: peerId, u: userId, now }
+      )?.c || 0;
+      this.setWarns(peerId, userId, cnt);
+    }
   }
   activeWarns(peerId, userId) {
-    return this.all(`SELECT * FROM warns WHERE peer_id = @p AND user_id = @u AND deleted = 0 ORDER BY id DESC`,
-      { p: peerId, u: userId });
+    this.cleanExpiredWarns(peerId, userId);
+    return this.all(`SELECT * FROM warns WHERE peer_id = @p AND user_id = @u AND deleted = 0 AND (date_expire IS NULL OR date_expire > @now) ORDER BY id DESC`,
+      { p: peerId, u: userId, now: localSqlNow() });
   }
   warnHistory(peerId, userId, limit = 20) {
     return this.all(`SELECT * FROM warns WHERE peer_id = @p AND user_id = @u ORDER BY id DESC LIMIT @l`,
@@ -142,21 +179,29 @@ class DB {
       { p: peerId, u: userId, a: adminId, r: reason, d: until });
   }
   getBan(peerId, userId) {
-    return this.get(`SELECT * FROM bans WHERE peer_id = @p AND user_id = @u ORDER BY id DESC LIMIT 1`,
+    const ban = this.get(`SELECT * FROM bans WHERE peer_id = @p AND user_id = @u ORDER BY id DESC LIMIT 1`,
       { p: peerId, u: userId });
+    if (!ban) return null;
+    if (ban.date_unban && ban.date_unban < localSqlNow()) {
+      this.removeBan(peerId, userId);
+      return null;
+    }
+    return ban;
   }
   removeBan(peerId, userId) {
     this.exec(`DELETE FROM bans WHERE peer_id = @p AND user_id = @u`, { p: peerId, u: userId });
   }
   banList(peerId) {
+    this.exec(`DELETE FROM bans WHERE peer_id = @p AND date_unban IS NOT NULL AND date_unban < @now`,
+      { p: peerId, now: localSqlNow() });
     return this.all(`SELECT * FROM bans WHERE peer_id = @p ORDER BY id DESC`, { p: peerId });
   }
 
   // ===== Logs =====
   log(peerId, type, userId, target, text, d1 = '', d2 = '') {
-    this.exec(`INSERT INTO logs (peer_id, user_id, target_id, type, text, data1, data2) 
-      VALUES (@p, @u, @t, @ty, @tx, @d1, @d2)`,
-      { p: peerId, u: userId, t: target, ty: type, tx: text, d1, d2 });
+    this.exec(`INSERT INTO logs (peer_id, user_id, target_id, type, text, data1, data2, date_log) 
+      VALUES (@p, @u, @t, @ty, @tx, @d1, @d2, @dl)`,
+      { p: peerId, u: userId, t: target, ty: type, tx: text, d1, d2, dl: localSqlNow() });
   }
   userLogs(peerId, userId, limit = 25) {
     return this.all(`SELECT * FROM logs WHERE peer_id = @p AND (user_id = @u OR target_id = @u) ORDER BY id DESC LIMIT @l`,
@@ -199,7 +244,13 @@ class DB {
 
   // ===== Bot Bans =====
   botBan(userId) {
-    return this.get(`SELECT * FROM bot_bans WHERE user_id = @u`, { u: userId });
+    const ban = this.get(`SELECT * FROM bot_bans WHERE user_id = @u`, { u: userId });
+    if (!ban) return undefined;
+    if (ban.date_unban && ban.date_unban < localSqlNow()) {
+      this.removeBotBan(userId);
+      return undefined;
+    }
+    return ban;
   }
   addBotBan(userId, type, adminId, reason, until, comment = '') {
     this.exec(`INSERT OR REPLACE INTO bot_bans (user_id, type_ban, banned_by, reason, date_unban, comment) 
@@ -237,16 +288,34 @@ class DB {
   reportById(id) {
     return this.get(`SELECT * FROM reports WHERE id = @id`, { id });
   }
-  reportCreate(fromId, peerId) {
-    this.exec(`INSERT INTO reports (from_id, peer_id) VALUES (@f, @p)`, { f: fromId, p: peerId });
+  reportCreate(fromId, peerId, category = 'Общее') {
+    this.exec(`INSERT INTO reports (from_id, peer_id, category, last_activity) VALUES (@f, @p, @c, @d)`,
+      { f: fromId, p: peerId, c: category, d: localSqlNow() });
     return this.db.prepare(`SELECT last_insert_rowid() as id`).get().id;
   }
   reportMessages(id, limit = 10) {
     return this.all(`SELECT * FROM report_messages WHERE report_id = @id ORDER BY id DESC LIMIT @l`, { id, l: limit });
   }
   reportAddMessage(id, fromId, text, worker = false, attach = 0) {
-    this.exec(`INSERT INTO report_messages (report_id, from_id, message, is_worker, attachments) 
-      VALUES (@id, @f, @m, @w, @a)`, { id, f: fromId, m: text, w: worker ? 1 : 0, a: attach });
+    this.exec(`INSERT INTO report_messages (report_id, from_id, message, is_worker, attachments, date_created) 
+      VALUES (@id, @f, @m, @w, @a, @d)`, { id, f: fromId, m: text, w: worker ? 1 : 0, a: attach, d: localSqlNow() });
+    return this.db.prepare(`SELECT last_insert_rowid() as id`).get().id;
+  }
+  reportAttachmentAdd(peerId, reportId, reportMessageId, fromId, info) {
+    this.exec(
+      `INSERT INTO report_attachments (peer_id, report_id, report_message_id, from_id, type, access_key, photo_id, photo_album_id, photo_owner_id, photo_user_id, photo_text)
+       VALUES (@p, @r, @m, @f, @t, @ak, @pid, @alb, @own, @usr, @txt)`,
+      {
+        p: peerId, r: reportId, m: reportMessageId, f: fromId,
+        t: info.type || 'photo', ak: info.access_key || null,
+        pid: info.photo_id || null, alb: info.photo_album_id || null,
+        own: info.photo_owner_id || null, usr: info.photo_user_id || null,
+        txt: info.photo_text || null
+      }
+    );
+  }
+  reportAttachments(reportId) {
+    return this.all(`SELECT * FROM report_attachments WHERE report_id = @id ORDER BY id`, { id: reportId });
   }
   reportSetClose(id, closed) {
     this.exec(`UPDATE reports SET closed = @c WHERE id = @id`, { id, c: closed });
@@ -299,8 +368,8 @@ class DB {
 
   // ===== Questions =====
   questionCreate(userId, fromId, text) {
-    this.exec(`INSERT INTO questions (user_id, from_id, question) VALUES (@u, @f, @t)`,
-      { u: userId, f: fromId, t: text });
+    this.exec(`INSERT INTO questions (user_id, from_id, question, date_add) VALUES (@u, @f, @t, @d)`,
+      { u: userId, f: fromId, t: text, d: localSqlNow() });
     return this.db.prepare(`SELECT last_insert_rowid() as id`).get().id;
   }
   question(id) {
@@ -420,6 +489,46 @@ class DB {
     const keys = Object.keys(fields);
     const set = keys.map(k => `${k} = @${k}`).join(', ');
     this.exec(`UPDATE countries SET ${set} WHERE id = @id`, { ...fields, id });
+  }
+
+  // ===== Mafia stats =====
+  mafiaStatAdd(userId, field, inc = 1) {
+    if (!['games', 'wins', 'mafia_wins', 'kills'].includes(field)) return;
+    this.exec(
+      `INSERT INTO mafia_stats (user_id, ${field}) VALUES (@u, @v)
+       ON CONFLICT(user_id) DO UPDATE SET ${field} = ${field} + @v`,
+      { u: userId, v: inc }
+    );
+  }
+  mafiaTop(limit = 10) {
+    return this.all(`SELECT * FROM mafia_stats ORDER BY wins DESC, games DESC LIMIT @l`, { l: limit });
+  }
+
+  // ===== Elections =====
+  electionCandidates(countryId) {
+    return this.all(`SELECT * FROM elections_candidates WHERE country_id = @c ORDER BY votes DESC, user_id`, { c: countryId });
+  }
+  electionCandidate(countryId, userId) {
+    return this.get(`SELECT * FROM elections_candidates WHERE country_id = @c AND user_id = @u`, { c: countryId, u: userId });
+  }
+  electionAddCandidate(countryId, userId, text) {
+    this.exec(
+      `INSERT OR REPLACE INTO elections_candidates (country_id, user_id, text, votes, date_add) VALUES (@c, @u, @t, 0, @d)`,
+      { c: countryId, u: userId, t: text, d: localSqlNow() }
+    );
+  }
+  electionHasVote(countryId, voterId) {
+    return this.get(`SELECT * FROM election_votes WHERE country_id = @c AND voter_id = @v`, { c: countryId, v: voterId });
+  }
+  electionVoteAdd(countryId, voterId, candidateId) {
+    this.exec(
+      `INSERT OR REPLACE INTO election_votes (country_id, voter_id, candidate_id, date_add) VALUES (@c, @v, @u, @d)`,
+      { c: countryId, v: voterId, u: candidateId, d: localSqlNow() }
+    );
+  }
+  electionClear(countryId) {
+    this.exec(`DELETE FROM elections_candidates WHERE country_id = @c`, { c: countryId });
+    this.exec(`DELETE FROM election_votes WHERE country_id = @c`, { c: countryId });
   }
 }
 

@@ -40,6 +40,9 @@ const cmds = {
 };
 
 export async function handle(ctx) {
-  if (cmds[ctx.command]) return cmds[ctx.command](ctx);
+  if (cmds[ctx.command]) {
+    await cmds[ctx.command](ctx);
+    return true;
+  }
   return false;
 }

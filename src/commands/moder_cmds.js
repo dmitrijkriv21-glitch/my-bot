@@ -1,8 +1,17 @@
 import { db } from '../db/database.js';
 import * as api from '../vk/api.js';
-import { commandsCheck, getArguments, nickUrl } from '../core/cmdChecker.js';
-import { addDays, formatDate, nowStr, paginate } from '../core/utils.js';
+import { commandsCheck, getArguments, nickUrl, splitTarget } from '../core/cmdChecker.js';
+import { addDays, formatDate, nowStr, paginate, emojiClear } from '../core/utils.js';
 import { CommandsHelp } from '../data/commandsList.js';
+import { modLog } from '../core/modlog.js';
+import { config } from '../../config.js';
+
+function canUsePool(ctx, peer, minPriority = 40) {
+  if (config.owners.includes(ctx.msg.FromId)) return true;
+  const pool = peer.in_pool ? db.pool(peer.in_pool) : null;
+  if (pool && pool.owner_id === ctx.msg.FromId) return true;
+  return db.member(ctx.msg.PeerId, ctx.msg.FromId).priority >= minPriority;
+}
 
 function parseRole(peerId, arg) {
   if (!arg) return -1;
@@ -22,8 +31,8 @@ function parseRole(peerId, arg) {
 const cmds = {
   async ban(ctx) {
     if (!(await commandsCheck(ctx.msg, 40, 'ban'))) return false;
-    const [targetStr, ...rest] = ctx.args;
-    const target = await api.resolveId(ctx.msg.ReplyMessage?.from_id || targetStr);
+    const { targetId, targetStr, rest } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
     if (!target) return ctx.reply(CommandsHelp.ban);
 
     const user = db.member(ctx.msg.PeerId, ctx.msg.FromId);
@@ -59,6 +68,7 @@ const cmds = {
     db.setPriority(ctx.msg.PeerId, target, 0);
     db.clearWarns(ctx.msg.PeerId, target);
     db.log(ctx.msg.PeerId, 8, ctx.msg.FromId, target, 'заблокировал', reason, banText);
+    await modLog(ctx.msg.PeerId, 'Блокировка (бан)', ctx.msg.FromId, target, `Срок: ${banText}. Причина: ${reason}`);
 
     const kb = api.keyboard([[{ label: 'Отмена', command: `unban id${target}`, color: 'negative' }]]);
     await ctx.reply(
@@ -79,13 +89,14 @@ const cmds = {
     }
     db.removeBan(ctx.msg.PeerId, target);
     db.log(ctx.msg.PeerId, 9, ctx.msg.FromId, target, 'разблокировал');
+    await modLog(ctx.msg.PeerId, 'Разблокировка', ctx.msg.FromId, target);
     await ctx.reply(`♻ ${nickUrl(ctx.msg.PeerId, target)} был разблокирован.<br>Разблокировал: ${nickUrl(ctx.msg.PeerId, ctx.msg.FromId)}`);
     return true;
   },
 
   async banlist(ctx) {
     if (!(await commandsCheck(ctx.msg, 40, 'banlist'))) return false;
-    const page = parseInt(ctx.args[0]) || 1;
+    const page = Math.max(1, parseInt(ctx.args[0]) || 1);
     const list = db.banList(ctx.msg.PeerId);
     if (!list.length) return ctx.reply('Заблокированных пользователей в этой беседе не найдено.');
 
@@ -97,7 +108,10 @@ const cmds = {
       text += `${(page - 1) * 25 + i + 1}. ${api.mention(b.user_id, names[b.user_id] || 'Пользователь')}<br>`;
     });
     text += `<br>Страница: ${page}<br>Всего страниц: ${total}`;
-    await ctx.reply(text);
+    const nav = [];
+    if (page > 1) nav.push({ label: '◀ Назад', command: `banlist ${page - 1}`, color: 'secondary' });
+    if (page < total) nav.push({ label: 'Вперёд ▶', command: `banlist ${page + 1}`, color: 'secondary' });
+    await ctx.reply(text, nav.length ? { keyboard: api.keyboard([nav]) } : {});
     return true;
   },
 
@@ -129,15 +143,15 @@ const cmds = {
 
   async setrole(ctx) {
     if (!(await commandsCheck(ctx.msg, 40, 'setrole'))) return false;
-    const [targetStr, ...roleArr] = ctx.args;
-    const target = await api.resolveId(ctx.msg.ReplyMessage?.from_id || targetStr);
+    const { targetId, targetStr, rest: roleArr } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
     if (!target) return ctx.reply(CommandsHelp.setrole);
 
     const role = roleArr.join(' ');
     if (!role) return ctx.reply(CommandsHelp.setrole);
 
     const targetPr = parseRole(ctx.msg.PeerId, role);
-    if (targetPr < 0) return ctx.reply('К сожалению, роль с таким приоритетом/названием не найдена.<br>Список доступных ролей: /roles');
+    if (targetPr < 0 || targetPr > 100) return ctx.reply('К сожалению, роль с таким приоритетом/названием не найдена.<br>Список доступных ролей: /roles');
 
     const user = db.member(ctx.msg.PeerId, ctx.msg.FromId);
     const tm = db.member(ctx.msg.PeerId, target);
@@ -159,6 +173,7 @@ const cmds = {
 
     db.setPriority(ctx.msg.PeerId, target, targetPr);
     db.log(ctx.msg.PeerId, 10, ctx.msg.FromId, target, 'выдал роль', String(targetPr));
+    await modLog(ctx.msg.PeerId, 'Выдача роли', ctx.msg.FromId, target, `${newName} (${targetPr})`);
 
     const kb = api.keyboard([[{ label: 'Снять', command: `rr id${target}`, color: 'negative' }]]);
     await ctx.reply(text, { keyboard: kb });
@@ -189,6 +204,7 @@ const cmds = {
     const oldName = db.roleName(ctx.msg.PeerId, tm.priority);
     db.setPriority(ctx.msg.PeerId, target, 0);
     db.log(ctx.msg.PeerId, 10, ctx.msg.FromId, target, 'снял роль', String(tm.priority));
+    await modLog(ctx.msg.PeerId, 'Снятие роли', ctx.msg.FromId, target, oldName);
     await ctx.reply(`${nick} теперь обычный пользователь.<br>Роль снял: ${adminNick}<br>Предыдущая роль: ${oldName}`);
     return true;
   },
@@ -204,24 +220,27 @@ const cmds = {
       return ctx.reply('Беседа не состоит в объединении. Используйте /addunity для включения конференции в объединение.');
     }
     const peers = db.poolPeers(peer.in_pool);
-    if (peers.length <= 1) {
-      return ctx.reply('Данную команду можно применять в объединениях, у которых есть 2 и более бесед.');
-    }
+    if (!peers.length) return ctx.reply('Беседа не состоит в объединении.');
+    const privileged = canUsePool(ctx, peer, 40);
+    let updated = 0;
 
     for (const p of peers) {
+      if (!db.peer(p.peer_id).active && p.peer_id !== ctx.msg.PeerId) continue;
       const user = db.member(p.peer_id, ctx.msg.FromId);
-      if (user.priority < 40) continue;
+      if (!privileged && user.priority < 40) continue;
       const tm = db.member(p.peer_id, target);
-      if (!tm) continue;
-      if (user.priority <= tm.priority) {
+      if (!tm || tm.priority === 0) continue;
+      if (!privileged && user.priority <= tm.priority) {
         if (p.peer_id === ctx.msg.PeerId) await ctx.reply('Вы не можете снять роль пользователю, приоритет которого выше или равен вашему.');
         continue;
       }
       db.setPriority(p.peer_id, target, 0);
+      updated++;
       const nick = nickUrl(p.peer_id, target);
       const adminNick = nickUrl(p.peer_id, ctx.msg.FromId);
       await api.sendMessage(p.peer_id, `${nick} теперь обычный пользователь.<br>Роль снял: ${adminNick}`);
     }
+    if (!updated) await ctx.reply('Не удалось снять роль ни в одной беседе объединения.');
     return true;
   },
 
@@ -270,6 +289,7 @@ const cmds = {
       : `☠ ${adminNick} включил режим тишины.<br><br>Сообщения обычных пользователей будут удалены при отправке!`;
 
     db.setPeer(ctx.msg.PeerId, { silence: s });
+    await modLog(ctx.msg.PeerId, 'Режим тишины включён', ctx.msg.FromId, 0, s === 1 ? 'Исключать' : 'Удалять сообщения');
     await ctx.reply(msg);
     return true;
   },
@@ -280,10 +300,11 @@ const cmds = {
     if (!search) return ctx.reply(CommandsHelp.getbynick);
 
     const nicks = db.nicksList(ctx.msg.PeerId);
-    const query = search.toLowerCase().replace(/\p{Cs}/gu, '').replace(/\s/g, '');
+    const query = emojiClear(search).toLowerCase().replace(/\s/g, '');
+    if (!query) return ctx.reply('Пользователи с похожими никнеймами не найдены.');
     const found = nicks.filter(n => {
-      const n2 = n.nick.toLowerCase().replace(/\p{Cs}/gu, '').replace(/\s/g, '');
-      return n2.includes(query) || query.includes(n2);
+      const n2 = emojiClear(n.nick).toLowerCase().replace(/\s/g, '');
+      return n2 && (n2.includes(query) || query.includes(n2));
     });
 
     if (!found.length) return ctx.reply('Пользователи с похожими никнеймами не найдены.');
@@ -291,7 +312,7 @@ const cmds = {
     const names = await api.getNames(found.map(n => n.user_id));
     let text = 'Список пользователей с похожими никнеймами:<br><br>';
     found.forEach((n, i) => {
-      text += `${i + 1}. ${api.mention(n.user_id, names[n.user_id] || n.user_id)} — ${n.nick}<br>`;
+      text += `${i + 1}. ${api.mention(n.user_id, names[n.user_id] || n.user_id)} - ${n.nick}<br>`;
     });
     await ctx.reply(text);
     return true;
@@ -299,22 +320,25 @@ const cmds = {
 
   async gkick(ctx) {
     if (!(await commandsCheck(ctx.msg, 40, 'gkick'))) return false;
-    const [targetStr, ...reasonArr] = ctx.args;
-    const target = await api.resolveId(ctx.msg.ReplyMessage?.from_id || targetStr);
+    const { targetId, targetStr, rest: reasonArr } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
     if (!target) return ctx.reply(CommandsHelp.gkick);
 
     const peer = db.peer(ctx.msg.PeerId);
     if (peer.in_pool === 0) return ctx.reply('Беседа не состоит в объединении. Используйте /addunity для включения конференции в объединение.');
     const peers = db.poolPeers(peer.in_pool);
-    if (peers.length <= 1) return ctx.reply('Данную команду можно применять в объединениях, у которых есть 2 и более бесед.');
+    if (!peers.length) return ctx.reply('Беседа не состоит в объединении.');
+    const privileged = canUsePool(ctx, peer, 40);
 
     const reason = reasonArr.join(' ') || 'не указана';
+    let updated = 0;
     for (const p of peers) {
+      if (!db.peer(p.peer_id).active && p.peer_id !== ctx.msg.PeerId) continue;
       const user = db.member(p.peer_id, ctx.msg.FromId);
-      if (user.priority < 40) continue;
+      if (!privileged && user.priority < 40) continue;
       const tm = db.member(p.peer_id, target);
       if (!tm) continue;
-      if (user.priority <= tm.priority) continue;
+      if (!privileged && user.priority <= tm.priority) continue;
 
       const nick = nickUrl(p.peer_id, target);
       const adminNick = nickUrl(p.peer_id, ctx.msg.FromId);
@@ -324,21 +348,25 @@ const cmds = {
         continue;
       }
       db.setPriority(p.peer_id, target, 0);
+      updated++;
       await api.sendMessage(p.peer_id, `${nick} был исключён из конференции.<br><br>Исключил: ${adminNick}<br>Причина: ${reason}`);
       db.log(p.peer_id, 3, ctx.msg.FromId, target, 'исключил (пулл)', reason);
     }
+    if (!updated) await ctx.reply('Не удалось исключить пользователя ни в одной беседе объединения.');
     return true;
   },
 
   async gzov(ctx) {
     if (!(await commandsCheck(ctx.msg, 40, 'gzov'))) return false;
     const peer = db.peer(ctx.msg.PeerId);
+    if (peer.set_mentions === 0) return ctx.reply('Упоминания (уведомления) отключены в настройках беседы.');
     if (peer.in_pool === 0) return ctx.reply('Беседа не состоит в объединении.');
     const peers = db.poolPeers(peer.in_pool);
-    if (peers.length <= 1) return ctx.reply('Требуется минимум 2 беседы.');
+    if (!peers.length) return ctx.reply('Беседа не состоит в объединении.');
 
     const reason = ctx.args.join(' ') || 'Причина не указана.';
     for (const p of peers) {
+      if (!db.peer(p.peer_id).active && p.peer_id !== ctx.msg.PeerId) continue;
       const res = await api.getConversationMembers(p.peer_id);
       if (!res) continue;
       const adminNick = nickUrl(p.peer_id, ctx.msg.FromId);
@@ -356,24 +384,29 @@ const cmds = {
 
   async gsnick(ctx) {
     if (!(await commandsCheck(ctx.msg, 40, 'gsnick'))) return false;
-    const [targetStr, ...nickArr] = ctx.args;
-    const target = await api.resolveId(ctx.msg.ReplyMessage?.from_id || targetStr);
+    const { targetId, targetStr, rest: nickArr } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
     const nick = nickArr.join(' ');
     if (!target || !nick) return ctx.reply(CommandsHelp.gsnick);
 
     const peer = db.peer(ctx.msg.PeerId);
-    if (peer.in_pool === 0) return ctx.reply('Беседа не состоит в объединении.');
+    if (peer.in_pool === 0) return ctx.reply('Беседа не состоит в объединении. Используйте /addunity.');
     const peers = db.poolPeers(peer.in_pool);
-    if (peers.length <= 1) return ctx.reply('Требуется минимум 2 беседы.');
+    if (!peers.length) return ctx.reply('Беседа не состоит в объединении.');
 
+    const privileged = canUsePool(ctx, peer, 40);
     const adminNick = nickUrl(ctx.msg.PeerId, ctx.msg.FromId);
+    let updated = 0;
     for (const p of peers) {
+      if (!db.peer(p.peer_id).active && p.peer_id !== ctx.msg.PeerId) continue;
       const user = db.member(p.peer_id, ctx.msg.FromId);
-      if (user.priority < 40) continue;
+      if (!privileged && user.priority < 40) continue;
       db.setNick(p.peer_id, target, nick);
+      updated++;
       const tn = nickUrl(p.peer_id, target);
       await api.sendMessage(p.peer_id, `${adminNick} установил никнейм для ${tn}: ${nick}`);
     }
+    if (!updated) await ctx.reply('Не удалось установить никнейм ни в одной беседе объединения.');
     return true;
   },
 
@@ -384,20 +417,25 @@ const cmds = {
     const target = Number(targetStr);
 
     const peer = db.peer(ctx.msg.PeerId);
-    if (peer.in_pool === 0) return ctx.reply('Беседа не состоит в объединении.');
+    if (peer.in_pool === 0) return ctx.reply('Беседа не состоит в объединении. Используйте /addunity.');
     const peers = db.poolPeers(peer.in_pool);
-    if (peers.length <= 1) return ctx.reply('Требуется минимум 2 беседы.');
+    if (!peers.length) return ctx.reply('Беседа не состоит в объединении.');
 
+    const privileged = canUsePool(ctx, peer, 40);
     const adminNick = nickUrl(ctx.msg.PeerId, ctx.msg.FromId);
+    let updated = 0;
     for (const p of peers) {
+      if (!db.peer(p.peer_id).active && p.peer_id !== ctx.msg.PeerId) continue;
       const user = db.member(p.peer_id, ctx.msg.FromId);
-      if (user.priority < 40) continue;
+      if (!privileged && user.priority < 40) continue;
       const tm = db.member(p.peer_id, target);
       if (!tm || !tm.nick) continue;
       db.setNick(p.peer_id, target, null);
+      updated++;
       const tn = nickUrl(p.peer_id, target);
       await api.sendMessage(p.peer_id, `${adminNick} удалил никнейм ${tn}.`);
     }
+    if (!updated) await ctx.reply('Никнейм не найден ни в одной беседе объединения.');
     return true;
   },
 
@@ -414,15 +452,17 @@ const cmds = {
 
     const ids = res.items.filter(i => i.member_id > 0).map(i => i.member_id);
     const notMembers = [];
+    let failed = false;
     for (let i = 0; i < ids.length; i += 500) {
       const chunk = ids.slice(i, i + 500);
       const check = await api.call('groups.isMember', {
         group_id: peer.group_id,
         user_ids: chunk.join(',')
       });
-      if (!check) continue;
+      if (!check) { failed = true; continue; }
       for (const m of check) if (m.member === 0) notMembers.push(m.user_id);
     }
+    if (failed) return ctx.reply('Ошибка проверки подписки на сообщество. Попробуйте позднее.');
 
     if (!notMembers.length) return ctx.reply('Все пользователи в беседе подписаны на необходимое сообщество.');
 
@@ -444,6 +484,9 @@ const cmds = {
 };
 
 export async function handle(ctx) {
-  if (cmds[ctx.command]) return cmds[ctx.command](ctx);
+  if (cmds[ctx.command]) {
+    await cmds[ctx.command](ctx);
+    return true;
+  }
   return false;
 }

@@ -1,6 +1,10 @@
 ﻿# Зависимости
 node_modules/
 
+# Секреты
+.env
+.env.local
+
 # База данных
 bot.db
 bot.db-shm
@@ -25,3 +29,7 @@ desktop.ini
 # Сборка
 dist/
 build/
+
+# Локальные служебные файлы
+.gigatool/
+log*.txt

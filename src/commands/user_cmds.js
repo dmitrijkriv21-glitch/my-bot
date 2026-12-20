@@ -1,17 +1,77 @@
 import { db } from '../db/database.js';
 import * as api from '../vk/api.js';
 import { config } from '../../config.js';
-import { commandsCheck, getArguments, nickUrl } from '../core/cmdChecker.js';
-import { emojiCount, emojiClear, nowStr, parseSqlDate, formatDate } from '../core/utils.js';
+import { commandsCheck, getArguments, nickUrl, splitTarget } from '../core/cmdChecker.js';
+import { emojiCount, emojiClear, nowStr, parseSqlDate, formatDate, addDays } from '../core/utils.js';
 import { CommandsHelp } from '../data/commandsList.js';
 import { cache } from '../core/cache.js';
 
+const HELP_SECTIONS = {
+  mod: {
+    title: '🛡 Модерация',
+    text: '!mute [ID/реплай] (минуты) (причина) - мут чата<br>' +
+      '!unmute, !kick, !warn, !unwarn, !getwarn, !warnhistory, !warnlist<br>' +
+      '!ban [ID] (дни) (причина), !unban, !banlist [стр.], !getban<br>' +
+      '!setrole, !removerole, !addhelper, !addmoder, !addadmin, !roles<br>' +
+      '!silence kick|delete - режим тишины<br>' +
+      '!filters, !filteradd, !filterdel, !filteredit - фильтр фраз<br>' +
+      '!settings, !modlog [off] - лог-канал, !captcha [on/off]'
+  },
+  games: {
+    title: '🎮 Игры и развлечения',
+    text: '!мафия - начать лобби; !топмафия - рейтинг игроков<br>' +
+      '!казино [сумма|все], !рулетка [сумма] [красный|чёрный]<br>' +
+      '!брак [ID], !браки, !развод - браки<br>' +
+      '!рабы, !buyslave, !sellslave, !jobslave, !armourslave, !slavepay<br>' +
+      '!баллотироваться, !выборы, !голосовать [ID], !итогивыборов'
+  },
+  econ: {
+    title: '💰 Экономика',
+    text: '!баланс, !профиль, !бонус, !топ [стр.], !топруб [стр.]<br>' +
+      '!shop [категория] [ID], !property, !sellprop [категория]<br>' +
+      '!pay [ID] [сумма], !обмен [евро], !transfertwo [евро]<br>' +
+      '!банк [put/take/инфо] [сумма] - вклад под 2% в сутки<br>' +
+      '!страна, !страны, !гражданство [страна], !казна<br>' +
+      '!ежедневка [забрать] - квест дня, !достижения'
+  },
+  tickets: {
+    title: '🎫 Тикеты и поддержка',
+    text: '!report [#категория] [текст] - создать тикет или дополнить открытый<br>' +
+      'Вложения (фото, документы) сохраняются и пересылаются администратору<br>' +
+      'Для персонала: !reports, !getreport [ID], !getdialog [ID], !openreport, !closereport, !answer, !markrep'
+  },
+  utils: {
+    title: '⚙ Утилиты',
+    text: '!help - это меню, !ping, !staff, !stats, !chatinfo, !online<br>' +
+      '!getnick, !setnick, !removenick, !nicknames [стр.], !nonames, !checknicks<br>' +
+      '!logs [ID] [стр.], !getdel [ID], !reg, !rules, !zov, !notmention<br>' +
+      '!вопрос [ID] [текст], !ответить, !вопросы, !checkban'
+  },
+  staff: {
+    title: '👑 Персоналу и владельцам',
+    text: '!setup, !setsettings, !unity, !unites, !addunity, !editunity<br>' +
+      '!owner, !addowner, !wipe, !whitelistlinks, !addlink, !removelink<br>' +
+      '!sync, !async [ID|-1], !games, !mentions, !peertoken, !stickers<br>' +
+      '!sysinfo, !sysban, !sysunban, !sysadmins, !setstaff, !sysrole<br>' +
+      '!filteradd и др. настройки - через /settings'
+  }
+};
+
 const cmds = {
   async help(ctx) {
-    await ctx.reply(
-      '🔔 Flux удобный и простой бот.<br><br>' +
-      'Разобраться с командами вам поможет статья - vk.ru/@fluxmanager-flux-komandy-bota'
-    );
+    const sub = (ctx.args[0] || '').toLowerCase();
+    if (sub === 'cat' || sub === 'раздел') {
+      const key = (ctx.args[1] || '').toLowerCase();
+      const sec = HELP_SECTIONS[key];
+      if (!sec) return ctx.reply('Раздел не найден.');
+      return ctx.reply(`${sec.title}<br><br>${sec.text}`);
+    }
+    const rows = [
+      [{ label: '🛡 Модерация', command: 'help cat mod', color: 'secondary' }, { label: '🎮 Игры', command: 'help cat games', color: 'secondary' }],
+      [{ label: '💰 Экономика', command: 'help cat econ', color: 'secondary' }, { label: '🎫 Тикеты', command: 'help cat tickets', color: 'secondary' }],
+      [{ label: '⚙ Утилиты', command: 'help cat utils', color: 'secondary' }, { label: '👑 Персонал', command: 'help cat staff', color: 'secondary' }]
+    ];
+    await ctx.reply('📚 Справка по разделам. Выберите категорию:', { keyboard: api.keyboard(rows) });
     return true;
   },
 
@@ -121,12 +181,13 @@ const cmds = {
 
   async sban(ctx) {
     if (!config.owners.includes(ctx.msg.FromId)) return false;
-    const [targetStr, ...reasonArr] = ctx.args;
-    const target = await api.resolveId(ctx.msg.ReplyMessage?.from_id || targetStr);
+    const { targetId, targetStr, rest } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
     if (!target) return ctx.reply(CommandsHelp.ban);
-    const reason = reasonArr.join(' ') || 'не указана';
+    const reason = rest.join(' ') || 'не указана';
     const nick = nickUrl(ctx.msg.PeerId, target);
     const adminNick = nickUrl(ctx.msg.PeerId, ctx.msg.FromId);
+    if (target > 0) db.addBotBan(target, 1, ctx.msg.FromId, reason, null);
     await ctx.reply(`${nick} получил блокировку.<br>Причина: ${reason}<br>Заблокировал: ${adminNick}`);
     return true;
   },
@@ -155,7 +216,7 @@ const cmds = {
       active: 1,
       owner: ownerId,
       inviter: ctx.msg.FromId,
-      vip: new Date(Date.now() + 30 * 86400_000).toISOString().slice(0, 19).replace('T', ' ')
+      vip: addDays(30)
     });
     if (ownerId) db.setPriority(ctx.msg.PeerId, ownerId, 100);
 
@@ -189,18 +250,26 @@ const cmds = {
         text += `<br>${db.roleName(ctx.msg.PeerId, mem.priority)}:<br>`;
         lastPr = mem.priority;
       }
-      const nm = mem.nick || names[r.user_id] || 'Пользователь';
+      const nm = names[r.user_id] || 'Пользователь';
       text += `- ${api.mention(r.user_id, nm)}<br>`;
     }
-    await ctx.reply(text);
+    const kb = api.keyboard([[
+      { label: 'Никнеймы', command: 'nicknames', color: 'positive', type: 'callback' }
+    ]]);
+    await ctx.reply(text, { keyboard: kb });
     return true;
   },
 
   async stats(ctx) {
     if (!(await commandsCheck(ctx.msg, 20, 'stats'))) return false;
 
-    const target = ctx.msg.ReplyMessage?.from_id
-      || (ctx.args[0] ? await api.resolveId(ctx.args[0]) : ctx.msg.FromId);
+    let target = ctx.msg.ReplyMessage?.from_id;
+    if (!target) {
+      if (ctx.args[0]) {
+        target = await api.resolveId(ctx.args[0]);
+        if (!target) return ctx.reply('Пользователь не найден.');
+      } else target = ctx.msg.FromId;
+    }
 
     const tm = db.member(ctx.msg.PeerId, target);
     const tGlobal = db.account(target);
@@ -278,8 +347,6 @@ const cmds = {
     return true;
   },
 
-  async setnick(ctx) { return false; },
-
   async removenick(ctx) {
     if (!(await commandsCheck(ctx.msg, 20, 'removenick'))) return false;
     const [targetStr] = await getArguments(ctx.msg, ['id']);
@@ -301,12 +368,19 @@ const cmds = {
     if (!(await commandsCheck(ctx.msg, 20, 'nicknames'))) return false;
     const nicks = db.nicksList(ctx.msg.PeerId);
     if (!nicks.length) return ctx.reply('Пользователей с никами нет.');
-    const names = await api.getNames(nicks.map(n => n.user_id));
-    let text = 'Список пользователей с никнеймами:<br><br>';
-    nicks.forEach((n, i) => {
-      text += `${i + 1}. ${api.mention(n.user_id, names[n.user_id] || n.user_id)} - ${n.nick}<br>`;
+    const perPage = 30;
+    const page = Math.max(1, parseInt(ctx.args[0]) || 1);
+    const total = Math.ceil(nicks.length / perPage) || 1;
+    const pageNicks = nicks.slice((page - 1) * perPage, page * perPage);
+    const names = await api.getNames(pageNicks.map(n => n.user_id));
+    let text = `Список пользователей с никнеймами (стр. ${page}/${total}):<br><br>`;
+    pageNicks.forEach((n, i) => {
+      text += `${(page - 1) * perPage + i + 1}. ${api.mention(n.user_id, names[n.user_id] || n.user_id)} - ${n.nick}<br>`;
     });
-    await ctx.reply(text);
+    const nav = [];
+    if (page > 1) nav.push({ label: '◀ Назад', command: `nicknames ${page - 1}`, color: 'secondary' });
+    if (page < total) nav.push({ label: 'Вперёд ▶', command: `nicknames ${page + 1}`, color: 'secondary' });
+    await ctx.reply(text, nav.length ? { keyboard: api.keyboard([nav]) } : {});
     return true;
   },
 
@@ -353,8 +427,12 @@ const cmds = {
     const [targetStr, pageStr] = await getArguments(ctx.msg, ['id', 'int']);
     if (!targetStr) return ctx.reply(CommandsHelp.logs);
     const target = Number(targetStr);
-    const page = Number(pageStr) || 1;
+    const page = Math.max(1, Number(pageStr) || 1);
     const perPage = 25;
+    const totalCount = db.get(
+      `SELECT COUNT(*) as c FROM logs WHERE peer_id = @p AND (user_id = @u OR target_id = @u)`,
+      { p: ctx.msg.PeerId, u: target }
+    )?.c || 0;
     const logs = db.userLogs(ctx.msg.PeerId, target, page * perPage);
     if (!logs.length) return ctx.reply('Действий пользователя нет.');
     const start = (page - 1) * perPage;
@@ -368,7 +446,7 @@ const cmds = {
       if (l.target_id) text += ` ${api.mention(l.target_id, names[l.target_id] || 'Пользователь')}`;
       text += '<br>';
     });
-    const total = Math.ceil(logs.length / perPage) || 1;
+    const total = Math.ceil(totalCount / perPage) || 1;
     text += `<br>Страница: ${page}<br>Всего: ${total}`;
     await ctx.reply(text);
     return true;
@@ -387,8 +465,8 @@ const cmds = {
 
   async question(ctx) {
     if (!(await commandsCheck(ctx.msg, 0, 'question'))) return false;
-    const [targetStr, ...textArr] = ctx.args;
-    const target = await api.resolveId(targetStr);
+    const { targetId, targetStr, rest: textArr } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
     if (!target || !textArr.length) return ctx.reply(CommandsHelp.question);
 
     const text = textArr.join(' ');
@@ -396,8 +474,7 @@ const cmds = {
     const targetA = db.account(target);
     if (targetA.accept_ls !== 1) return ctx.reply('К сожалению, указанный человек не разрешил получать сообщения от нашего бота, необходимо чтобы он написал [fluxmanager|боту] любое сообщение.');
 
-    const res = db.exec(`INSERT INTO questions (user_id, from_id, question) VALUES (@u, @f, @t)`, { u: target, f: ctx.msg.FromId, t: text });
-    const id = res.lastInsertRowid;
+    const id = db.questionCreate(target, ctx.msg.FromId, text);
     const names = await api.getNames([target, ctx.msg.FromId]);
     const kb = api.keyboard([[
       { label: 'ответить', command: `answerquest ${id}`, color: 'positive', type: 'callback' },
@@ -472,7 +549,94 @@ const cmds = {
     return true;
   },
 
+  async report(ctx) {
+    if (!(await commandsCheck(ctx.msg, 0, 'report'))) return false;
+    let args = [...ctx.args];
+    let category = 'Общее';
+    if (args[0]) {
+      const m = args[0].match(/^#(.{1,30})$/);
+      if (m) { category = m[1]; args.shift(); }
+      else if (/^[^.!?]{1,30}:$/.test(args[0])) { category = args[0].slice(0, -1); args.shift(); }
+    }
+    const text = args.join(' ').trim();
+    const atts = extractReportAttachments(ctx.msg);
+    if (!text && !atts.length) return ctx.reply(CommandsHelp.report);
+    const acc = db.account(ctx.msg.FromId);
+    if (acc.ban_report) return ctx.reply('Доступ к отправке тикетов ограничен администратором.');
+
+    let r = db.reportByFrom(ctx.msg.FromId, ctx.msg.PeerId);
+    const isNew = !r;
+    const id = r ? r.id : db.reportCreate(ctx.msg.FromId, ctx.msg.PeerId, category);
+    const msgId = db.reportAddMessage(id, ctx.msg.FromId, text || '[вложение]', false, atts.length ? 1 : 0);
+    for (const a of atts) db.reportAttachmentAdd(ctx.msg.PeerId, id, msgId, ctx.msg.FromId, a.info);
+    db.exec(`UPDATE reports SET last_activity = @d WHERE id = @id`, { d: nowStr(), id });
+
+    // Уведомление агентам поддержки
+    try {
+      const names = await api.getNames([ctx.msg.FromId]);
+      const who = api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || 'Пользователь');
+      const admins = new Set(config.owners);
+      for (const a of db.adminsAll()) {
+        if (a.access_reports || a.access_answer || a.staff_role !== 'agent') admins.add(a.user_id);
+      }
+      const attach = atts.map(a => a.attach).filter(Boolean).join(',');
+      const notifyText = isNew
+        ? `📩 Новый тикет #${id} [${category}] от ${who}<br><br>${text || '[вложение]'}`
+        : `📨 Дополнение к тикету #${id} от ${who}<br><br>${text || '[вложение]'}`;
+      const targets = r?.worker ? [r.worker] : [...admins];
+      for (const uid of targets) {
+        if (!uid || uid === ctx.msg.FromId) continue;
+        await api.sendMessage(uid, notifyText, attach ? { attachment: attach } : {}).catch(() => {});
+      }
+    } catch (e) {
+      console.error('[REPORT NOTIFY]', e.message);
+    }
+
+    await ctx.reply(r
+      ? `Ваш тикет #${id} обновлён (${category}). Ожидайте ответа администратора.`
+      : `Ваш тикет #${id} создан [${category}]. Ожидайте ответа администратора.`);
+    return true;
+  },
+
+  async checkban(ctx) {
+    if (!(await commandsCheck(ctx.msg, 0, 'checkban'))) return false;
+    const [targetStr] = await getArguments(ctx.msg, ['id']);
+    const target = targetStr ? Number(targetStr) : ctx.msg.FromId;
+    const ban = db.getBan(ctx.msg.PeerId, target);
+    const sys = db.botBan(target);
+    const lines = [];
+    if (ban) {
+      lines.push(`Блокировка в беседе: да<br>Причина: ${ban.reason || 'не указана'}<br>Срок: ${ban.date_unban ? 'до ' + formatDate(ban.date_unban) : 'перманентно'}`);
+    } else {
+      lines.push('Блокировка в беседе: нет');
+    }
+    if (sys) {
+      lines.push(`Блокировка бота: да (тип ${sys.type_ban})<br>Причина: ${sys.reason || 'не указана'}<br>Срок: ${sys.date_unban ? 'до ' + formatDate(sys.date_unban) : 'перманентно'}`);
+    } else {
+      lines.push('Блокировка бота: нет');
+    }
+    await ctx.reply(`${nickUrl(ctx.msg.PeerId, target)}<br><br>${lines.join('<br>')}`);
+    return true;
+  },
+
+  async markrep(ctx) {
+    const [idStr, markStr] = ctx.args;
+    const id = parseInt(idStr);
+    const mark = Math.max(0, Math.min(5, parseInt(markStr) || 0));
+    if (!id) return ctx.reply('Поставьте оценку.');
+    const r = db.reportById(id);
+    if (!r) return true;
+    if (r.from_id !== ctx.msg.FromId) return true;
+    if (r.closed !== 1) return ctx.reply('Тикет ещё не закрыт.');
+    if (r.mark !== -1) return ctx.reply('Тикет уже оценён.');
+    db.reportSetMark(id, mark);
+    if (r.worker) db.adminAddMark(r.worker, mark);
+    await ctx.reply(`[id${r.from_id}|Вы] оценили тикет #${r.id}.`);
+    return true;
+  },
+
   async обнять(ctx) { return rpCommand(ctx, 'обнял(а)'); },
+  async obnyat(ctx) { return rpCommand(ctx, 'обнял(а)'); },
   async поцеловать(ctx) { return rpCommand(ctx, 'поцеловал(а)'); },
   async kiss(ctx) { return rpCommand(ctx, 'поцеловал(а)'); },
   async minet(ctx) { return rpCommand(ctx, 'сделал(а) минет'); },
@@ -489,6 +653,32 @@ const cmds = {
   },
 };
 
+function extractReportAttachments(msg) {
+  const res = [];
+  for (const a of (msg.Attachments || [])) {
+    if (a.type === 'photo' && a.photo) {
+      const p = a.photo;
+      res.push({
+        info: {
+          type: 'photo', access_key: p.access_key || null, photo_id: p.id,
+          photo_album_id: p.album_id || null, photo_owner_id: p.owner_id || null,
+          photo_user_id: p.user_id || null, photo_text: p.text || 'Фото'
+        },
+        attach: `photo${p.owner_id}_${p.id}${p.access_key ? '_' + p.access_key : ''}`
+      });
+    } else if (a.type === 'doc' && a.doc) {
+      res.push({ info: { type: 'doc', photo_text: a.doc.title || 'Документ' }, attach: `doc${a.doc.owner_id}_${a.doc.id}` });
+    } else if (a.type === 'audio' && a.audio) {
+      res.push({ info: { type: 'audio', photo_text: a.audio.title || 'Аудио' }, attach: `audio${a.audio.owner_id}_${a.audio.id}` });
+    } else if (a.type === 'video' && a.video) {
+      res.push({ info: { type: 'video', photo_text: a.video.title || 'Видео' }, attach: `video${a.video.owner_id}_${a.video.id}` });
+    } else if (a.type === 'audio_message' && a.audio_message) {
+      res.push({ info: { type: 'audio_message', photo_text: 'Голосовое сообщение' }, attach: `audio_message${a.audio_message.owner_id}_${a.audio_message.id}` });
+    }
+  }
+  return res;
+}
+
 async function rpCommand(ctx, verb) {
   const [targetStr] = await getArguments(ctx.msg, ['id']);
   if (!targetStr) return ctx.reply(`Укажите получателя.`);
@@ -502,6 +692,9 @@ async function rpCommand(ctx, verb) {
 }
 
 export async function handle(ctx) {
-  if (cmds[ctx.command]) return cmds[ctx.command](ctx);
+  if (cmds[ctx.command]) {
+    await cmds[ctx.command](ctx);
+    return true;
+  }
   return false;
 }

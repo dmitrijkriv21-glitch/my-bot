@@ -1,3 +1,5 @@
+import { db } from '../db/database.js';
+
 // Системные роли агентов поддержки (не путать с ролями беседы!)
 export const STAFF_ROLES = {
   none:          { level: 0,  name: 'Пользователь',                 prefix: '' },
@@ -56,10 +58,10 @@ export function getStaffInfo(code) {
 }
 
 // Проверка: является ли пользователь системным админом уровня >= 70
-// Владельцы бота (config.owners) — да, всегда.
+// Владельцы бота (config.owners) - да, всегда.
 export function isSysAdmin(userId, ownersList = []) {
   if (ownersList.includes(userId)) return true;
-  const adm = (typeof db !== 'undefined' && db?.admin) ? db.admin(userId) : null;
+  const adm = db.admin(userId);
   if (!adm) return false;
   return getStaffLevel(adm.staff_role) >= SYS_ADMIN_MIN_LEVEL;
 }

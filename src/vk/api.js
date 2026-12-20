@@ -5,13 +5,14 @@ const API_VERSION = '5.199';
 const http = axios.create({ baseURL: 'https://api.vk.com/method/', timeout: 30000 });
 
 const SILENT_ERRORS = new Set([6, 9]);
-const SILENT_METHODS = new Set(['messages.send']);
+const SILENT_METHODS = new Set(['messages.send', 'messages.sendMessageEventAnswer']);
 
 export async function call(method, params = {}) {
   try {
+    const { access_token, ...rest } = params;
     const { data } = await http.post(method, new URLSearchParams({
-      ...params,
-      access_token: config.token,
+      ...rest,
+      access_token: access_token || config.token,
       v: API_VERSION
     }));
     if (data.error) {
@@ -46,7 +47,12 @@ export async function sendMessage(peerId, text, opts = {}) {
     const parts = [];
     const pieces = text.split('<br>');
     let cur = '';
-    for (const p of pieces) {
+    for (let p of pieces) {
+      while (p.length > 3900) {
+        if (cur) { parts.push(cur); cur = ''; }
+        parts.push(p.slice(0, 3900));
+        p = p.slice(3900);
+      }
       if ((cur + p).length > 3900) {
         if (cur) parts.push(cur);
         cur = '';
@@ -135,7 +141,8 @@ export async function getNames(ids) {
 export async function getUser(id) {
   if (id < 0) {
     const res = await call('groups.getById', { group_id: -id });
-    return res?.[0]?.name || 'Сообщество';
+    const group = Array.isArray(res) ? res[0] : res?.groups?.[0];
+    return group?.name || 'Сообщество';
   }
   const names = await getNames([id]);
   return names[id] || 'Пользователь';
@@ -153,22 +160,36 @@ export function userMention(userId) {
 
 export async function resolveId(arg) {
   if (!arg) return null;
-  arg = arg.trim();
+  arg = String(arg).trim();
 
   if (arg.startsWith('[')) {
-    const m = arg.match(/\[(?:id|club)(-?\d+)/i);
-    if (m) return Number(m[1]);
+    const m = arg.match(/\[(id|club|public)(-?\d+)/i);
+    if (m) {
+      const n = Math.abs(Number(m[2]));
+      return m[1].toLowerCase() === 'id' ? n : -n;
+    }
     return null;
   }
 
+  const parseLocal = (name) => {
+    const m = /^(id|club|public)(\d+)$/i.exec(name);
+    if (!m) return null;
+    return m[1].toLowerCase() === 'id' ? Number(m[2]) : -Number(m[2]);
+  };
+
   const vk = arg.match(/vk\.(?:com|ru)\/([a-zA-Z0-9_.]+)/i);
   if (vk) {
+    const local = parseLocal(vk[1]);
+    if (local !== null) return local;
     const res = await call('utils.resolveScreenName', { screen_name: vk[1] });
     if (!res) return null;
     return res.type === 'group' ? -res.object_id : res.object_id;
   }
 
   if (/^-?\d+$/.test(arg)) return Number(arg);
+
+  const local = parseLocal(arg);
+  if (local !== null) return local;
 
   const res = await call('utils.resolveScreenName', { screen_name: arg });
   if (!res) return null;
@@ -208,11 +229,12 @@ export async function getInviteLink(peerId) {
 }
 
 export async function sendEventAnswer(eventId, userId, peerId, text) {
+  if (!eventId || !userId || !peerId) return null;
   return call('messages.sendMessageEventAnswer', {
-    event_id: eventId,
-    user_id: userId,
-    peer_id: peerId,
-    event_data: JSON.stringify({ type: 'show_snackbar', text })
+    event_id: String(eventId),
+    user_id: Number(userId),
+    peer_id: Number(peerId),
+    event_data: JSON.stringify({ type: 'show_snackbar', text: String(text || 'Готово') })
   });
 }
 

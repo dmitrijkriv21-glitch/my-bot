@@ -35,7 +35,9 @@ CREATE TABLE IF NOT EXISTS peers (
   sys_mention_worker INTEGER DEFAULT 0,
   sys_mention_date  TEXT DEFAULT '',
   sys_mention_comment TEXT DEFAULT '',
-  sys_mention_non_active INTEGER DEFAULT 0
+  sys_mention_non_active INTEGER DEFAULT 0,
+  log_peer          INTEGER NOT NULL DEFAULT 0,
+  captcha           INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS peer_members (
@@ -70,7 +72,8 @@ CREATE TABLE IF NOT EXISTS warns (
   admin_id   INTEGER NOT NULL,
   reason     TEXT NOT NULL,
   deleted    INTEGER NOT NULL DEFAULT 0,
-  date_add   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  date_add   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  date_expire TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bans (
@@ -111,7 +114,9 @@ CREATE TABLE IF NOT EXISTS accounts (
   ban_report     INTEGER NOT NULL DEFAULT 0,
   access_token   TEXT DEFAULT '',
   date_bonus_last TEXT,
-  date_reg_vk    TEXT DEFAULT ''
+  date_reg_vk    TEXT DEFAULT '',
+  bank           INTEGER NOT NULL DEFAULT 0,
+  bank_date      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bot_bans (
@@ -142,6 +147,7 @@ CREATE TABLE IF NOT EXISTS reports (
   closed        INTEGER NOT NULL DEFAULT 0,
   worker        INTEGER NOT NULL DEFAULT 0,
   mark          INTEGER NOT NULL DEFAULT -1,
+  category      TEXT NOT NULL DEFAULT 'Общее',
   last_activity TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -378,6 +384,48 @@ CREATE TABLE IF NOT EXISTS settings_smartphones (
 );
 CREATE TABLE IF NOT EXISTS settings_computers (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS achievements (
+  user_id INTEGER NOT NULL,
+  code TEXT NOT NULL,
+  date_get TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (user_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS daily_quests (
+  user_id INTEGER PRIMARY KEY,
+  date TEXT NOT NULL,
+  type TEXT NOT NULL,
+  target INTEGER NOT NULL DEFAULT 1,
+  progress INTEGER NOT NULL DEFAULT 0,
+  reward INTEGER NOT NULL DEFAULT 0,
+  claimed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mafia_stats (
+  user_id INTEGER PRIMARY KEY,
+  games INTEGER NOT NULL DEFAULT 0,
+  wins INTEGER NOT NULL DEFAULT 0,
+  mafia_wins INTEGER NOT NULL DEFAULT 0,
+  kills INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS elections_candidates (
+  country_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  text TEXT NOT NULL DEFAULT '',
+  votes INTEGER NOT NULL DEFAULT 0,
+  date_add TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (country_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS election_votes (
+  country_id INTEGER NOT NULL,
+  voter_id INTEGER NOT NULL,
+  candidate_id INTEGER NOT NULL,
+  date_add TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (country_id, voter_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_peer_members ON peer_members(peer_id, user_id);

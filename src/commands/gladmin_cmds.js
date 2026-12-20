@@ -2,6 +2,14 @@ import { db } from '../db/database.js';
 import * as api from '../vk/api.js';
 import { commandsCheck, getArguments, nickUrl } from '../core/cmdChecker.js';
 import { CommandsHelp } from '../data/commandsList.js';
+import { config } from '../../config.js';
+
+function canUsePool(ctx, peer, minPriority = 80) {
+  if (config.owners.includes(ctx.msg.FromId)) return true;
+  const pool = peer.in_pool ? db.pool(peer.in_pool) : null;
+  if (pool && pool.owner_id === ctx.msg.FromId) return true;
+  return db.member(ctx.msg.PeerId, ctx.msg.FromId).priority >= minPriority;
+}
 
 function parseRole(peerId, arg) {
   if (!arg) return -1;
@@ -63,17 +71,21 @@ const cmds = {
     if (!targetStr) return ctx.reply(CommandsHelp.gadmin);
     const target = Number(targetStr);
     const peer = db.peer(ctx.msg.PeerId);
-    if (peer.in_pool === 0) return ctx.reply('Беседа не в объединении.');
+    if (peer.in_pool === 0) return ctx.reply('Беседа не в объединении. Используйте /addunity.');
     const peers = db.poolPeers(peer.in_pool);
-    if (peers.length <= 1) return ctx.reply('Требуется минимум 2 беседы.');
+    if (!peers.length) return ctx.reply('Беседа не в объединении.');
+    const privileged = canUsePool(ctx, peer, 80);
 
+    let updated = 0;
     for (const p of peers) {
+      if (!db.peer(p.peer_id).active && p.peer_id !== ctx.msg.PeerId) continue;
       const user = db.member(p.peer_id, ctx.msg.FromId);
-      if (user.priority < 80) continue;
+      if (!privileged && user.priority < 80) continue;
       const tm = db.member(p.peer_id, target);
-      if (!tm || user.priority <= tm.priority || tm.priority >= 60) continue;
+      if (!tm || (!privileged && user.priority <= tm.priority) || tm.priority >= 60) continue;
       const oldName = db.roleName(p.peer_id, tm.priority);
       db.setPriority(p.peer_id, target, 60);
+      updated++;
       const nick = nickUrl(p.peer_id, target);
       const adminNick = nickUrl(p.peer_id, ctx.msg.FromId);
       const text = tm.priority !== 0
@@ -81,6 +93,7 @@ const cmds = {
         : `${nick} получил права администратора.<br>Выдал: ${adminNick}`;
       await api.sendMessage(p.peer_id, text);
     }
+    if (!updated) await ctx.reply('Не удалось выдать роль ни в одной беседе объединения.');
     return true;
   },
 
@@ -93,7 +106,7 @@ const cmds = {
     if (isNaN(pr) || pr < 0 || pr > 100) return ctx.reply(CommandsHelp.newrole);
 
     const user = db.member(ctx.msg.PeerId, ctx.msg.FromId);
-    if (user.priority < pr) return ctx.reply('Нельзя изменить роль, приоритет которой больше или равен вашему.');
+    if (user.priority <= pr) return ctx.reply('Нельзя изменить роль, приоритет которой больше или равен вашему.');
 
     if (name.length >= 26 && !db.peerIsVip(ctx.msg.PeerId))
       return ctx.reply('Использовать больше 25 символов в ролях можно только в VIP беседах.');
@@ -115,16 +128,21 @@ const cmds = {
     const peer = db.peer(ctx.msg.PeerId);
     if (peer.in_pool === 0) return ctx.reply('Беседа не в объединении.');
     const peers = db.poolPeers(peer.in_pool);
-    if (peers.length <= 1) return ctx.reply('Требуется минимум 2 беседы.');
+    if (!peers.length) return ctx.reply('Беседа не в объединении.');
+    const privileged = canUsePool(ctx, peer, 80);
 
+    let updated = 0;
     for (const p of peers) {
+      if (!db.peer(p.peer_id).active && p.peer_id !== ctx.msg.PeerId) continue;
       const user = db.member(p.peer_id, ctx.msg.FromId);
-      if (user.priority < 80) continue;
-      if (user.priority < pr) continue;
+      if (!privileged && user.priority < 80) continue;
+      if (!privileged && user.priority <= pr) continue;
       db.setRoleName(p.peer_id, pr, name, ctx.msg.FromId);
+      updated++;
       const adminNick = nickUrl(p.peer_id, ctx.msg.FromId);
       await api.sendMessage(p.peer_id, `${adminNick} изменил название роли с приоритетом ${pr}.<br><br>Новое название роли: ${name}`);
     }
+    if (!updated) await ctx.reply('Не удалось изменить роль ни в одной беседе объединения.');
     return true;
   },
 
@@ -152,17 +170,22 @@ const cmds = {
     const peer = db.peer(ctx.msg.PeerId);
     if (peer.in_pool === 0) return ctx.reply('Беседа не в объединении.');
     const peers = db.poolPeers(peer.in_pool);
-    if (peers.length <= 1) return ctx.reply('Требуется минимум 2 беседы.');
+    if (!peers.length) return ctx.reply('Беседа не в объединении.');
+    const privileged = canUsePool(ctx, peer, 80);
 
+    let updated = 0;
     for (const p of peers) {
+      if (!db.peer(p.peer_id).active && p.peer_id !== ctx.msg.PeerId) continue;
       const user = db.member(p.peer_id, ctx.msg.FromId);
-      if (user.priority < 80) continue;
+      if (!privileged && user.priority < 80) continue;
       const pr = parseRole(p.peer_id, arg);
-      if (pr < 0 || user.priority <= pr) continue;
+      if (pr < 0 || (!privileged && user.priority <= pr)) continue;
       db.deleteRole(p.peer_id, pr);
+      updated++;
       const adminNick = nickUrl(p.peer_id, ctx.msg.FromId);
       await api.sendMessage(p.peer_id, `${adminNick} удалил роль с приоритетом ${pr}`);
     }
+    if (!updated) await ctx.reply('Роль не найдена или недостаточно прав ни в одной беседе объединения.');
     return true;
   },
 
@@ -175,9 +198,9 @@ const cmds = {
       return ctx.reply('Приветствие беседы было удалено. Для установки повторно отправьте команду с текстом.');
     }
     if (!text) return ctx.reply(CommandsHelp.welcome);
-    if (text.length >= 1000 && !db.peerIsVip(ctx.msg.PeerId))
+    if (text.length > 1000 && !db.peerIsVip(ctx.msg.PeerId))
       return ctx.reply('Использовать больше 1000 символов в приветствии можно только в VIP беседах.');
-    if (text.length >= 2000) return ctx.reply('Использовать больше 2000 символов в приветствии нельзя.');
+    if (text.length > 2000) return ctx.reply('Использовать больше 2000 символов в приветствии нельзя.');
     db.setPeer(ctx.msg.PeerId, { welcome_text: text });
     await ctx.reply('Приветствие беседы было успешно установлено.');
     return true;
@@ -192,16 +215,16 @@ const cmds = {
       return ctx.reply('Правила беседы были удалены. Для установки повторно отправьте команду с текстом.');
     }
     if (!text) return ctx.reply(CommandsHelp.setrules);
-    if (text.length >= 1000 && !db.peerIsVip(ctx.msg.PeerId))
+    if (text.length > 1000 && !db.peerIsVip(ctx.msg.PeerId))
       return ctx.reply('Использовать больше 1000 символов в правилах можно только в VIP беседах.');
-    if (text.length >= 5000) return ctx.reply('Использовать больше 5000 символов в правилах нельзя.');
+    if (text.length > 5000) return ctx.reply('Использовать больше 5000 символов в правилах нельзя.');
     db.setPeer(ctx.msg.PeerId, { rules_text: text });
     await ctx.reply('Правила беседы были успешно установлены.');
     return true;
   },
 
   async setpublic(ctx) {
-    if (!(await commandsCheck(ctx.msg, 80, 'public'))) return false;
+    if (!(await commandsCheck(ctx.msg, 80, 'setpublic'))) return false;
     const arg = ctx.args[0];
     const adminNick = nickUrl(ctx.msg.PeerId, ctx.msg.FromId);
 
@@ -223,14 +246,14 @@ const cmds = {
       return ctx.reply('У данной беседы нет привязанного сообщества, либо отсутствует привязанный токен.<br><br>Привязать токен: !peertoken<br>Привязать группу: !setpublic');
 
     const res = await api.getConversationMembers(ctx.msg.PeerId);
-    if (!res) return ctx.reply('Ошибка обработки команды — возможно, у бота нет прав администратора в беседе.');
+    if (!res) return ctx.reply('Ошибка обработки команды - возможно, у бота нет прав администратора в беседе.');
     const ids = res.items.filter(i => i.member_id > 0).map(i => i.member_id);
     if (ids.length >= 150) return ctx.reply('Команда не рабоатет, если в конференции или в группе более 150 участников в целях безопасности.');
 
     const groupRes = await api.call('groups.getMembers', {
       group_id: peer.group_id, access_token: peer.access_token
     });
-    if (!groupRes) return ctx.reply('Ошибка обработки команды — возможно, у бота нет прав администратора в беседе, либо введен неправильный ID группы.');
+    if (!groupRes) return ctx.reply('Ошибка обработки команды - возможно, у бота нет прав администратора в беседе, либо введен неправильный ID группы.');
     if (groupRes.count >= 150) return ctx.reply('Команда не рабоатет, если в конференции или в группе более 150 участников в целях безопасности.');
 
     const groupIds = groupRes.items || [];
@@ -272,6 +295,32 @@ const cmds = {
     return true;
   },
 
+  async modlog(ctx) {
+    if (!(await commandsCheck(ctx.msg, 80, 'modlog'))) return false;
+    const arg = (ctx.args[0] || '').toLowerCase();
+    if (arg === 'off' || arg === '0' || arg === 'выкл' || arg === 'удалить') {
+      db.setPeer(ctx.msg.PeerId, { log_peer: 0 });
+      return ctx.reply('Лог-канал модерации отключён.');
+    }
+    if (!ctx.msg.IsChat) return ctx.reply('Эту команду нужно использовать в беседе, которая станет лог-каналом.');
+    db.setPeer(ctx.msg.PeerId, { log_peer: ctx.msg.PeerId });
+    return ctx.reply('Этот чат назначен лог-каналом действий модерации. Отключить: /modlog off');
+  },
+
+  async captcha(ctx) {
+    if (!(await commandsCheck(ctx.msg, 80, 'captcha'))) return false;
+    const p = db.peer(ctx.msg.PeerId);
+    const arg = (ctx.args[0] || '').toLowerCase();
+    const enable = arg === 'on' || arg === 'вкл' || arg === '1' ? true
+      : arg === 'off' || arg === 'выкл' || arg === '0' ? false
+      : !p.captcha;
+    db.setPeer(ctx.msg.PeerId, { captcha: enable ? 1 : 0 });
+    await ctx.reply(enable
+      ? 'Капча при вступлении включена: новые участники должны решить пример.'
+      : 'Капча при вступлении отключена.');
+    return true;
+  },
+
   async inactive(ctx) {
     if (!(await commandsCheck(ctx.msg, 80, 'inactive'))) return false;
     const days = parseInt(ctx.args[0]) || 0;
@@ -280,7 +329,7 @@ const cmds = {
       return ctx.reply('Необходимо указать, за какой период нужно показать/исключить неактивных пользователей (от 2 до 30).<br><br>Пример: !неактив 3');
 
     const res = await api.getConversationMembers(ctx.msg.PeerId);
-    if (!res) return ctx.reply('Ошибка обработки команды — возможно, у бота нет прав администратора в беседе.');
+    if (!res) return ctx.reply('Ошибка обработки команды - возможно, у бота нет прав администратора в беседе.');
 
     const ids = res.items.filter(i => i.member_id > 0).map(i => i.member_id);
     const minDate = new Date(Date.now() - days * 86400_000);
@@ -295,7 +344,11 @@ const cmds = {
         { p: ctx.msg.PeerId, u: id }
       );
       if (!active.length) toKick.push(id);
-      else if (new Date(active[0].date_create) < minDate) toKick.push(id);
+      else {
+        const [yy, mm, dd] = String(active[0].date_create).split('_').map(Number);
+        const lastDate = new Date(yy, (mm || 1) - 1, dd || 1);
+        if (isNaN(lastDate.getTime()) || lastDate < minDate) toKick.push(id);
+      }
     }
 
     if (!toKick.length) return ctx.reply('Нет пользователей, не проявлявших активности за указанный период.');
@@ -317,6 +370,9 @@ const cmds = {
 };
 
 export async function handle(ctx) {
-  if (cmds[ctx.command]) return cmds[ctx.command](ctx);
+  if (cmds[ctx.command]) {
+    await cmds[ctx.command](ctx);
+    return true;
+  }
   return false;
 }

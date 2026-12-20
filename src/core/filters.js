@@ -1,8 +1,9 @@
 import { db } from '../db/database.js';
 import { config } from '../../config.js';
-import { emojiCount, extractDomain } from './utils.js';
+import { emojiCount, extractDomain, addMinutes } from './utils.js';
 import { mat } from '../data/mat.js';
 import { cache } from './cache.js';
+import { modLog } from './modlog.js';
 
 export function containsMat(text) {
   if (!text) return false;
@@ -20,7 +21,7 @@ export function containsBadLink(text, peerId) {
   for (const m of matches) {
     const domain = extractDomain(m);
     if (!domain) continue;
-    const isWhite = whitelist.some(w => domain.endsWith(w)) || dbWhitelist.some(w => domain === w);
+    const isWhite = whitelist.some(w => domain === w || domain.endsWith('.' + w)) || dbWhitelist.some(w => domain === w);
     if (!isWhite) return true;
   }
   return false;
@@ -114,13 +115,15 @@ async function checkAntiFlood(msg, member, peer, api) {
           `${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователь')} исключён.<br>Причина: подозрительная активность (флуд).`
         );
       }
+      await modLog(msg.PeerId, 'Исключение за флуд (антифлуд)', 0, msg.FromId);
       return false;
     } else if (peer.set_action_activity === 2) {
-      const until = new Date(Date.now() + 3600_000).toISOString().slice(0, 19).replace('T', ' ');
+      const until = addMinutes(60);
       db.setMute(msg.PeerId, msg.FromId, until);
       await api.sendMessage(msg.PeerId,
         `${api.mention(msg.FromId, 'Пользователь')} получил блокировку чата на 1 час.<br>Причина: подозрительная активность.`
       );
+      await modLog(msg.PeerId, 'Мут за флуд (антифлуд)', 0, msg.FromId);
       return false;
     }
   }
@@ -144,6 +147,7 @@ export async function runFilters(msg, api) {
     } else {
       await api.deleteMessage(msg.PeerId, msg.ConversationMessageId);
     }
+    await modLog(msg.PeerId, peer.set_kickphotos === 2 ? 'Исключение за фото' : 'Удаление фото', 0, msg.FromId);
     return false;
   }
 
@@ -157,6 +161,7 @@ export async function runFilters(msg, api) {
     } else {
       await api.deleteMessage(msg.PeerId, msg.ConversationMessageId);
     }
+    await modLog(msg.PeerId, peer.set_kickposts === 2 ? 'Исключение за пост' : 'Удаление поста', 0, msg.FromId);
     return false;
   }
 
@@ -171,6 +176,7 @@ export async function runFilters(msg, api) {
       const urls = await api.getNames([msg.FromId]);
       await api.sendMessage(msg.PeerId, `Сообщение ${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователя')} удалено за NSFW-стикер.`);
     }
+    await modLog(msg.PeerId, peer.set_kicknsfw === 2 ? 'Исключение за NSFW-стикер' : 'Удаление за NSFW-стикер', 0, msg.FromId);
     return false;
   }
 
@@ -184,7 +190,7 @@ export async function runFilters(msg, api) {
       const res = await api.kickUser(msg.PeerId, msg.FromId);
       if (res === null) {
         await api.sendMessage(msg.PeerId,
-          `${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователь')} отправил запрещённую ссылку, но не исключён — имеет права администратора.`,
+          `${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователь')} отправил запрещённую ссылку, но не исключён - имеет права администратора.`,
           { keyboard: btn }
         );
         return false;
@@ -197,10 +203,11 @@ export async function runFilters(msg, api) {
     } else {
       await api.deleteMessage(msg.PeerId, msg.ConversationMessageId);
       await api.sendMessage(msg.PeerId,
-        `Сообщение ${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователя')} удалено — ссылка на сторонний сайт.`,
+        `Сообщение ${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователя')} удалено - ссылка на сторонний сайт.`,
         { keyboard: btn }
       );
     }
+    await modLog(msg.PeerId, peer.set_kicklinks === 2 ? 'Исключение за ссылку' : 'Удаление за ссылку', 0, msg.FromId, text.slice(0, 300));
     return false;
   }
 
@@ -221,12 +228,13 @@ export async function runFilters(msg, api) {
       }
     } else if (peer.set_action_activity === 2) {
       await api.deleteMessage(msg.PeerId, msg.ConversationMessageId);
-      const until = new Date(Date.now() + 3600_000).toISOString().slice(0, 19).replace('T', ' ');
+      const until = addMinutes(60);
       db.setMute(msg.PeerId, msg.FromId, until);
       await api.sendMessage(msg.PeerId,
         `${api.mention(msg.FromId, 'Пользователь')} получил блокировку чата на 1 час.<br>Причина: большое количество стикеров.`
       );
     }
+    await modLog(msg.PeerId, 'Нарушение: много эмодзи/стикеров', 0, msg.FromId);
     return false;
   }
 
@@ -240,7 +248,7 @@ export async function runFilters(msg, api) {
       const kick = await api.kickUser(msg.PeerId, msg.FromId);
       if (kick === null) {
         await api.sendMessage(msg.PeerId,
-          `${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователь')} отправил мат, но не исключён — имеет права администратора.`,
+          `${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователь')} отправил мат, но не исключён - имеет права администратора.`,
           { keyboard: btn }
         );
         return false;
@@ -253,10 +261,11 @@ export async function runFilters(msg, api) {
     } else {
       await api.deleteMessage(msg.PeerId, msg.ConversationMessageId);
       await api.sendMessage(msg.PeerId,
-        `Сообщение ${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователя')} удалено — мат.`,
+        `Сообщение ${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователя')} удалено - мат.`,
         { keyboard: btn }
       );
     }
+    await modLog(msg.PeerId, peer.set_kickobscen === 2 ? 'Исключение за мат' : 'Удаление за мат', 0, msg.FromId);
     return false;
   }
 
@@ -313,10 +322,11 @@ export async function runFilters(msg, api) {
       } else {
         await api.deleteMessage(msg.PeerId, msg.ConversationMessageId);
         await api.sendMessage(msg.PeerId,
-          `Сообщение ${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователя')} удалено — запрещённая фраза.`,
+          `Сообщение ${api.mention(msg.FromId, urls[msg.FromId] || 'Пользователя')} удалено - запрещённая фраза.`,
           { keyboard: btn }
         );
       }
+      await modLog(msg.PeerId, 'Запрещённая фраза', 0, msg.FromId);
       return false;
     }
   }

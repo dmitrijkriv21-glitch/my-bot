@@ -1,16 +1,17 @@
 import { db } from '../db/database.js';
 import * as api from '../vk/api.js';
-import { commandsCheck, getArguments, nickUrl } from '../core/cmdChecker.js';
+import { commandsCheck, getArguments, nickUrl, splitTarget } from '../core/cmdChecker.js';
 import { addMinutes, addDays, nowStr, formatDate, secondsWord, emojiCount } from '../core/utils.js';
 import { CommandsHelp } from '../data/commandsList.js';
 import { config } from '../../config.js';
 import { cache } from '../core/cache.js';
+import { modLog } from '../core/modlog.js';
 
 const cmds = {
   async mute(ctx) {
     if (!(await commandsCheck(ctx.msg, 20, 'mute'))) return false;
-    const [targetStr, minStr, ...reasonArr] = ctx.args;
-    const target = await api.resolveId(ctx.msg.ReplyMessage?.from_id || targetStr);
+    const { targetId, targetStr, rest } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
     if (!target) return ctx.reply(CommandsHelp.mute);
 
     const user = db.member(ctx.msg.PeerId, ctx.msg.FromId);
@@ -19,13 +20,21 @@ const cmds = {
     if (user.priority <= tm.priority && peer.owner !== ctx.msg.FromId)
       return ctx.reply('Вы не можете заблокировать чат участнику, роль которого выше или равна вашей.');
 
-    let mins = parseInt(minStr) || 10;
+    const minStr = rest[0];
+    let mins = parseInt(minStr);
+    let reasonArr = rest.slice(1);
+    if (minStr !== undefined && isNaN(mins)) {
+      mins = 10;
+      reasonArr = rest;
+    }
+    if (isNaN(mins) || mins <= 0) mins = 10;
     const reason = reasonArr.join(' ') || 'не указана';
     if (mins > 10000) mins = 10000;
 
     const until = addMinutes(mins);
     db.setMute(ctx.msg.PeerId, target, until);
     db.log(ctx.msg.PeerId, 5, ctx.msg.FromId, target, 'выдал блокировку чата', reason);
+    await modLog(ctx.msg.PeerId, 'Мут чата', ctx.msg.FromId, target, `${mins} мин. Причина: ${reason}`);
 
     const nick = nickUrl(ctx.msg.PeerId, target);
     const adminNick = nickUrl(ctx.msg.PeerId, ctx.msg.FromId);
@@ -59,14 +68,15 @@ const cmds = {
     const adminNick = nickUrl(ctx.msg.PeerId, ctx.msg.FromId);
     db.setMute(ctx.msg.PeerId, target, null);
     db.log(ctx.msg.PeerId, 4, ctx.msg.FromId, target, 'снял блокировку чата');
+    await modLog(ctx.msg.PeerId, 'Снятие мута', ctx.msg.FromId, target);
     await ctx.reply(`${nick} больше не имеет блокировки чата.<br>Снял: ${adminNick}`);
     return true;
   },
 
   async kick(ctx) {
     if (!(await commandsCheck(ctx.msg, 20, 'kick'))) return false;
-    const [targetStr, ...reasonArr] = ctx.args;
-    const target = await api.resolveId(ctx.msg.ReplyMessage?.from_id || targetStr);
+    const { targetId, targetStr, rest } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
     if (!target) return ctx.reply(CommandsHelp.kick);
 
     const user = db.member(ctx.msg.PeerId, ctx.msg.FromId);
@@ -78,7 +88,7 @@ const cmds = {
     if (tm.gamemode && user.priority < tm.gamemode)
       return ctx.reply('Вы не можете исключить участника, у него иммунитет.');
 
-    const reason = reasonArr.join(' ') || 'не указана';
+    const reason = rest.join(' ') || 'не указана';
     const nick = nickUrl(ctx.msg.PeerId, target);
     const adminNick = nickUrl(ctx.msg.PeerId, ctx.msg.FromId);
 
@@ -88,6 +98,7 @@ const cmds = {
 
     db.setPriority(ctx.msg.PeerId, target, 0);
     db.log(ctx.msg.PeerId, 3, ctx.msg.FromId, target, 'исключил', reason);
+    await modLog(ctx.msg.PeerId, 'Исключение из беседы', ctx.msg.FromId, target, `Причина: ${reason}`);
 
     const kb = api.keyboard([[{ label: 'Заблокировать', command: `ban id${target}`, color: 'negative' }]]);
     let text = '';
@@ -102,17 +113,18 @@ const cmds = {
 
   async warn(ctx) {
     if (!(await commandsCheck(ctx.msg, 20, 'warn'))) return false;
-    const [targetStr, ...reasonArr] = ctx.args;
-    const target = await api.resolveId(ctx.msg.ReplyMessage?.from_id || targetStr);
+    const { targetId, targetStr, rest } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
     if (!target) return ctx.reply(CommandsHelp.warn);
 
+    db.cleanExpiredWarns(ctx.msg.PeerId, target);
     const user = db.member(ctx.msg.PeerId, ctx.msg.FromId);
     const tm = db.member(ctx.msg.PeerId, target);
     const peer = db.peer(ctx.msg.PeerId);
     if (user.priority <= tm.priority && peer.owner !== ctx.msg.FromId)
       return ctx.reply('Вы не можете выдать предупреждение участнику, роль которого выше или равна вашей.');
 
-    const reason = reasonArr.join(' ') || 'не указана';
+    const reason = rest.join(' ') || 'не указана';
     const nick = nickUrl(ctx.msg.PeerId, target);
     const adminNick = nickUrl(ctx.msg.PeerId, ctx.msg.FromId);
     const warns = tm.warns;
@@ -120,6 +132,7 @@ const cmds = {
     db.addWarn(ctx.msg.PeerId, target, ctx.msg.FromId, reason);
     db.setWarns(ctx.msg.PeerId, target, warns + 1);
     db.log(ctx.msg.PeerId, 6, ctx.msg.FromId, target, 'выдал предупреждение', reason);
+    await modLog(ctx.msg.PeerId, 'Предупреждение', ctx.msg.FromId, target, `Причина: ${reason} (${warns + 1}/3)`);
 
     if (warns >= 2) {
       db.clearWarns(ctx.msg.PeerId, target);
@@ -152,6 +165,7 @@ const cmds = {
     if (!targetStr) return ctx.reply(CommandsHelp.unwarn);
 
     const target = Number(targetStr);
+    db.cleanExpiredWarns(ctx.msg.PeerId, target);
     const user = db.member(ctx.msg.PeerId, ctx.msg.FromId);
     const tm = db.member(ctx.msg.PeerId, target);
     if (user.priority <= tm.priority)
@@ -163,6 +177,7 @@ const cmds = {
     if (warns.length) db.deleteWarn(warns[0].id);
     db.setWarns(ctx.msg.PeerId, target, tm.warns - 1);
     db.log(ctx.msg.PeerId, 7, ctx.msg.FromId, target, 'снял предупреждение');
+    await modLog(ctx.msg.PeerId, 'Снятие предупреждения', ctx.msg.FromId, target);
 
     const nick = nickUrl(ctx.msg.PeerId, target);
     const adminNick = nickUrl(ctx.msg.PeerId, ctx.msg.FromId);
@@ -218,7 +233,7 @@ const cmds = {
     const names = await api.getNames(members.map(m => m.user_id));
     let text = 'Список пользователей с предупреждениями:<br>';
     members.forEach((m, i) => {
-      text += `${i + 1}. ${api.mention(m.user_id, names[m.user_id] || m.user_id)} — ${m.warns}/3<br>`;
+      text += `${i + 1}. ${api.mention(m.user_id, names[m.user_id] || m.user_id)} - ${m.warns}/3<br>`;
     });
     await ctx.reply(text);
     return true;
@@ -251,7 +266,7 @@ const cmds = {
   },
 
   async notmention(ctx) {
-    if (!(await commandsCheck(ctx.msg, 20, 'notmention'))) return false;
+    if (!(await commandsCheck(ctx.msg, 0, 'notmention'))) return false;
     const m = db.member(ctx.msg.PeerId, ctx.msg.FromId);
     if (m.no_mention) {
       db.setNoMention(ctx.msg.PeerId, ctx.msg.FromId, false);
@@ -265,6 +280,8 @@ const cmds = {
 
   async zov(ctx) {
     if (!(await commandsCheck(ctx.msg, 20, 'zov'))) return false;
+    const peer = db.peer(ctx.msg.PeerId);
+    if (peer.set_mentions === 0) return ctx.reply('Упоминания (уведомления) отключены в настройках беседы.');
     const text = ctx.args.join(' ') || 'Причина не указана.';
     const res = await api.getConversationMembers(ctx.msg.PeerId);
     if (!res) return ctx.reply('Ошибка получения данных.');
@@ -274,7 +291,7 @@ const cmds = {
     for (const item of res.items) {
       if (item.member_id > 0) {
         const mem = db.member(ctx.msg.PeerId, item.member_id);
-        if (!mem.no_mention) msg += `[id${item.member_id}|]`;
+        if (!mem.no_mention) msg += `[id${item.member_id}|&#8300;]`;
       }
     }
     await ctx.reply(msg);
@@ -304,8 +321,13 @@ const cmds = {
   async stats(ctx) {
     if (!(await commandsCheck(ctx.msg, 20, 'stats'))) return false;
 
-    const target = ctx.msg.ReplyMessage?.from_id
-      || (ctx.args[0] ? await api.resolveId(ctx.args[0]) : ctx.msg.FromId);
+    let target = ctx.msg.ReplyMessage?.from_id;
+    if (!target) {
+      if (ctx.args[0]) {
+        target = await api.resolveId(ctx.args[0]);
+        if (!target) return ctx.reply('Пользователь не найден.');
+      } else target = ctx.msg.FromId;
+    }
 
     const tm = db.member(ctx.msg.PeerId, target);
     const tGlobal = db.account(target);
@@ -314,14 +336,14 @@ const cmds = {
     const status = db.roleName(ctx.msg.PeerId, tm.priority);
 
     let vipStatus = 'нет';
-    let vipTime = '—';
+    let vipTime = '-';
     if (tGlobal.vip_type != 0) {
-      vipStatus = `𝑽𝑰𝑷 — ${tGlobal.vip_type}`;
+      vipStatus = `𝑽𝑰𝑷 - ${tGlobal.vip_type}`;
       vipTime = tGlobal.vip ? formatDate(tGlobal.vip) : '∞';
     }
 
     const peer = db.peer(ctx.msg.PeerId);
-    let inviterText = '—';
+    let inviterText = '-';
     if (peer.inviter && peer.inviter !== 0) {
       const invNames = await api.getNames([peer.inviter]);
       inviterText = api.mention(peer.inviter, invNames[peer.inviter] || 'Пользователь');
@@ -437,7 +459,7 @@ const cmds = {
     const names = await api.getNames(nicks.map(n => n.user_id));
     let text = 'Список пользователей с никнеймами:<br><br>';
     nicks.forEach((n, i) => {
-      text += `${i + 1}. ${api.mention(n.user_id, names[n.user_id] || n.user_id)} — ${n.nick}<br>`;
+      text += `${i + 1}. ${api.mention(n.user_id, names[n.user_id] || n.user_id)} - ${n.nick}<br>`;
     });
     await ctx.reply(text);
     return true;
@@ -486,8 +508,12 @@ const cmds = {
     const [targetStr, pageStr] = await getArguments(ctx.msg, ['id', 'int']);
     if (!targetStr) return ctx.reply(CommandsHelp.logs);
     const target = Number(targetStr);
-    const page = Number(pageStr) || 1;
+    const page = Math.max(1, Number(pageStr) || 1);
     const perPage = 25;
+    const totalCount = db.get(
+      `SELECT COUNT(*) as c FROM logs WHERE peer_id = @p AND (user_id = @u OR target_id = @u)`,
+      { p: ctx.msg.PeerId, u: target }
+    )?.c || 0;
     const logs = db.userLogs(ctx.msg.PeerId, target, page * perPage);
     if (!logs.length) return ctx.reply('Действий пользователя нет.');
     const start = (page - 1) * perPage;
@@ -501,7 +527,7 @@ const cmds = {
       if (l.target_id) text += ` ${api.mention(l.target_id, names[l.target_id] || 'Пользователь')}`;
       text += '<br>';
     });
-    const total = Math.ceil(logs.length / perPage) || 1;
+    const total = Math.ceil(totalCount / perPage) || 1;
     text += `<br>Страница: ${page}<br>Всего: ${total}`;
     await ctx.reply(text);
     return true;
@@ -512,10 +538,18 @@ const cmds = {
 
     const adm = db.admin(ctx.msg.FromId);
     const isStaff = config.owners.includes(ctx.msg.FromId) || adm;
-    if (!isStaff) return ctx.reply('Команда доступна только агентам поддержки.');
+    if (!isStaff) return ctx.reply('Нет доступа.');
 
     const key = `target_getquest_${ctx.msg.FromId}`;
     if (cache.get(key)) return ctx.reply(`Вы уже рассматриваете #${cache.get(key)}.<br><br>/work ${cache.get(key)}.`);
+    const openQuest = db.get(
+      `SELECT peer_id FROM peers WHERE sys_mention_worker = @u AND sys_mention_non_active = 0 AND active = 0 LIMIT 1`,
+      { u: ctx.msg.FromId }
+    );
+    if (openQuest) {
+      cache.set(key, openQuest.peer_id, 300);
+      return ctx.reply(`Вы уже рассматриваете #${openQuest.peer_id}.<br><br>/work ${openQuest.peer_id}.`);
+    }
 
     const rows = db.all(`SELECT * FROM peers WHERE active = 0 AND inviter != 0 AND sys_mention_worker = 0 ORDER BY date_last ASC LIMIT 1`);
     if (!rows.length) return ctx.reply('На данный момент нет бесед, которые деактивировали бота.');
@@ -524,7 +558,7 @@ const cmds = {
     const url = await api.getNames([p.owner, p.inviter].filter(x => x));
     let text = `Вам попалась деактивированная беседа.<br><br>`;
     text += `ID: ${p.peer_id}<br>`;
-    text += p.owner ? `Владелец: ${api.mention(p.owner, url[p.owner] || 'Пользователь')}<br>` : 'Владелец: — (не была ни разу активирована)<br>';
+    text += p.owner ? `Владелец: ${api.mention(p.owner, url[p.owner] || 'Пользователь')}<br>` : 'Владелец: - (не была ни разу активирована)<br>';
     text += `Пригласил бота: ${api.mention(p.inviter, url[p.inviter] || 'Пользователь')}<br>`;
     text += `Последнее название: ${p.title}<br>`;
     text += `Последнее количество человек: ${p.current_members}<br>`;
@@ -541,6 +575,9 @@ const cmds = {
 };
 
 export async function handle(ctx) {
-  if (cmds[ctx.command]) return cmds[ctx.command](ctx);
+  if (cmds[ctx.command]) {
+    await cmds[ctx.command](ctx);
+    return true;
+  }
   return false;
 }

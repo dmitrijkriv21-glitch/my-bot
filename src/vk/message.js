@@ -11,6 +11,8 @@ export class Message {
     this.TextOrigin = obj.text || '';
     this.Date = obj.date || 0;
     this.Payload = obj.payload || null;
+    this.IsEdit = false;
+    this.IsNew = false;
     this.Attachments = obj.attachments || null;
     this.FwdMessages = obj.fwd_messages || null;
     this.ReplyMessage = obj.reply_message || null;

@@ -3,12 +3,39 @@ import * as api from '../vk/api.js';
 import { config } from '../../config.js';
 import { cache } from '../core/cache.js';
 import { formatMoney, formatEuro, formatDoll, parseMoney, nowStr, addDays, formatDate } from '../core/utils.js';
-import { CommandsHelp } from '../data/commandsList.js';
+import { CommandsHelp, AnalogsCommands } from '../data/commandsList.js';
 import { getMenu, setMenu, MENU } from '../core/menu.js';
 import {
   STAFF_ROLES, STAFF_ROLE_ORDER, STAFF_DEFAULTS,
   getStaffLevel, getStaffInfo
 } from '../data/staffRoles.js';
+
+const LS_ALIAS_MAP = (() => {
+  const map = new Map();
+  for (const [canonical, aliases] of Object.entries(AnalogsCommands)) {
+    map.set(canonical.toLowerCase(), canonical);
+    for (const a of aliases.split('/')) {
+      const low = a.trim().toLowerCase();
+      if (low) map.set(low, canonical);
+    }
+  }
+  return map;
+})();
+
+function resolveLSCommand(raw) {
+  const low = (raw || '').toLowerCase();
+  return LS_ALIAS_MAP.get(low) || low;
+}
+
+// Цель команды: из reply-сообщения или из первого аргумента
+async function targetAndRest(ctx) {
+  if (ctx.msg.ReplyMessage?.from_id) {
+    return { target: ctx.msg.ReplyMessage.from_id, rest: ctx.args };
+  }
+  const [targetStr, ...rest] = ctx.args;
+  if (!targetStr) return { target: null, rest };
+  return { target: await api.resolveId(targetStr), rest };
+}
 
 // ================ Проверки доступа ================
 function isOwner(userId) {
@@ -65,7 +92,7 @@ export async function handleLS(msg) {
   if (!config.prefixes.includes(prefix)) return false;
 
   const parts = msg.Text.slice(1).trim().split(/\s+/);
-  const command = (parts.shift() || '').toLowerCase();
+  const command = resolveLSCommand((parts.shift() || '').toLowerCase());
   if (!command) return false;
 
   const ctx = {
@@ -158,10 +185,9 @@ export async function handleLS(msg) {
 // ================ СИСТЕМНЫЕ РОЛИ STAFF ================
 async function cmdAssignRole(ctx, roleCode) {
   if (!canManageStaff(ctx.msg.FromId))
-    return ctx.reply('Только Директор (80) и Генеральный Директор (90) или владелец бота могут назначать роли.');
+    return ctx.reply('Нет доступа.');
 
-  const [targetStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target } = await targetAndRest(ctx);
   if (!target) return ctx.reply(`Использование: /${ctx.command} [ID/ссылка]`);
 
   if (!canAssignRole(ctx.msg.FromId, roleCode)) {
@@ -194,8 +220,8 @@ async function cmdAssignRole(ctx, roleCode) {
 }
 
 async function cmdSetStaff(ctx) {
-  const [targetStr, roleCode] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest } = await targetAndRest(ctx);
+  const roleCode = rest[0];
   if (!target || !roleCode) {
     return ctx.reply(
       'Использование: /setstaff [ID] [роль]<br><br>' +
@@ -209,8 +235,7 @@ async function cmdSetStaff(ctx) {
 
 async function cmdRemoveStaff(ctx) {
   if (!canManageStaff(ctx.msg.FromId)) return ctx.reply('Нет доступа.');
-  const [targetStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target } = await targetAndRest(ctx);
   if (!target) return ctx.reply('Использование: /removestaff [ID/ссылка]');
   const adm = db.admin(target);
   if (!adm) return ctx.reply('Пользователь не в команде.');
@@ -230,8 +255,11 @@ async function cmdRemoveStaff(ctx) {
 }
 
 async function cmdStaffRole(ctx) {
-  const [targetStr] = ctx.args;
-  const target = targetStr ? await api.resolveId(targetStr) : ctx.msg.FromId;
+  let target = ctx.msg.ReplyMessage?.from_id || 0;
+  if (!target) {
+    const [targetStr] = ctx.args;
+    target = targetStr ? await api.resolveId(targetStr) : ctx.msg.FromId;
+  }
   if (!target) return ctx.reply('Укажите ID.');
 
   const adm = db.admin(target);
@@ -325,8 +353,8 @@ async function cmdSysAdmins(ctx) {
 // ================ ДЕНЬГИ ================
 async function cmdGiveRub(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_givemoney')) return ctx.reply('Нет доступа.');
-  const [targetStr, sumArg] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest } = await targetAndRest(ctx);
+  const sumArg = rest[0];
   if (!target) return ctx.reply(CommandsHelp.givemoney);
   const amount = parseMoney(sumArg);
   if (amount === 0) return ctx.reply(CommandsHelp.givemoney);
@@ -341,8 +369,8 @@ async function cmdGiveRub(ctx) {
 
 async function cmdGiveEuro(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_givemoney')) return ctx.reply('Нет доступа.');
-  const [targetStr, sumArg] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest } = await targetAndRest(ctx);
+  const sumArg = rest[0];
   if (!target) return ctx.reply(CommandsHelp.givemoney);
   const amount = parseMoney(sumArg);
   if (amount === 0) return ctx.reply(CommandsHelp.givemoney);
@@ -356,15 +384,16 @@ async function cmdGiveEuro(ctx) {
 
 async function cmdGiveVip(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_givevip')) return ctx.reply('Нет доступа.');
-  const [targetStr, daysStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest } = await targetAndRest(ctx);
+  const daysStr = rest[0];
   if (!target) return ctx.reply(CommandsHelp.givevip);
   const days = parseInt(daysStr);
   if (isNaN(days)) return ctx.reply(CommandsHelp.givevip);
 
+  const wasVip = db.userIsVip(target);
   const a = db.account(target);
   let newVipType = 1;
-  if (db.userIsVip(target) && a.vip_type < 20) newVipType = a.vip_type + 1;
+  if (wasVip && a.vip_type > 0 && a.vip_type < 20) newVipType = a.vip_type + 1;
   let vipTime = null, timeText = 'перманентно';
 
   if (days === 0) {
@@ -385,8 +414,8 @@ async function cmdGiveVip(ctx) {
 // ================ БАН БОТА ================
 async function cmdSysBan(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_sysban')) return ctx.reply('Нет доступа.');
-  const [targetStr, typeStr, ...rest] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest: tail } = await targetAndRest(ctx);
+  const [typeStr, ...rest] = tail;
   if (!target) return ctx.reply(CommandsHelp.sysban);
 
   const type = parseInt(typeStr) || 1;
@@ -413,8 +442,7 @@ async function cmdSysBan(ctx) {
 
 async function cmdSysUnban(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_sysunban')) return ctx.reply('Нет доступа.');
-  const [targetStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target } = await targetAndRest(ctx);
   if (!target) return ctx.reply(CommandsHelp.sysunban);
   db.removeBotBan(target);
   const names = await api.getNames([ctx.msg.FromId, target]);
@@ -424,8 +452,8 @@ async function cmdSysUnban(ctx) {
 // ================ SYSINFO ================
 async function cmdSysInfo(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_sysinfo')) return ctx.reply('Нет доступа.');
-  const [targetStr, tabStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest } = await targetAndRest(ctx);
+  const tabStr = rest[0];
   if (!target) return ctx.reply(CommandsHelp.sysinfo);
 
   const ban = db.botBan(target);
@@ -696,7 +724,7 @@ async function cmdReports(ctx) {
   const names = await api.getNames(list.map(r => r.from_id));
   let text = 'Открытые тикеты:<br><br>';
   list.forEach(r => {
-    text += `#${r.id}. ${api.mention(r.from_id, names[r.from_id] || 'Пользователь')} | Последняя активность: ${formatDate(r.last_activity)}<br>`;
+    text += `#${r.id}. [${r.category || 'Общее'}] ${api.mention(r.from_id, names[r.from_id] || 'Пользователь')} | Последняя активность: ${formatDate(r.last_activity)}<br>`;
   });
   text += '<br>Для подробного просмотра тикета используйте команду /getreport';
   await ctx.reply(text);
@@ -719,6 +747,7 @@ async function cmdGetReport(ctx) {
 
   await ctx.reply(
     `Информация о тикете #${id}:<br><br>` +
+    `Категория: ${r.category || 'Общее'}<br>` +
     `Отправитель: ${api.mention(r.from_id, names[r.from_id] || 'Пользователь')} (ID: ${r.from_id})<br>` +
     `Конференция: ${r.peer_id}<br>Закрыт? - ${r.closed ? 'да' : 'нет'}<br>` +
     `Рассматривает: ${worker}<br>Последняя активность: ${formatDate(r.last_activity)}<br><br>Посмотреть диалог: /getdialog ${id}`,
@@ -734,10 +763,14 @@ async function cmdGetDialog(ctx) {
   if (!r) return ctx.reply('Введён неправильный ID тикета.');
 
   const msgs = db.reportMessages(id, 10);
-  let text = 'Показаны последние 10 сообщений.<br><br>';
+  const atts = db.reportAttachments(id);
+  let text = `Тикет #${id} [${r.category || 'Общее'}]. Показаны последние 10 сообщений.<br><br>`;
   msgs.reverse().forEach(m => {
     const sender = m.is_worker ? 'Админ' : 'Клиент';
-    text += `${formatDate(m.date_created)} | ${sender}: ${m.message}<br>`;
+    const mAtts = atts.filter(a => a.report_message_id === m.id);
+    let attText = '';
+    if (mAtts.length) attText = ' [вложения: ' + mAtts.map(a => a.type === 'photo' ? `фото ${a.photo_id || ''}` : a.type).join(', ') + ']';
+    text += `${formatDate(m.date_created)} | ${sender}: ${m.message}${attText}<br>`;
   });
 
   const kb = api.keyboard([[
@@ -798,6 +831,7 @@ async function cmdAnswer(ctx) {
   const r = db.reportById(id);
   if (!r) return ctx.reply('Введён неправильный ID тикета.');
   if (r.worker && r.worker !== ctx.msg.FromId) return ctx.reply('Данный тикет уже рассматривает другой администратор.');
+  if (!r.worker) db.reportSetWorker(id, ctx.msg.FromId);
 
   cache.set(`answer_ticket_${ctx.msg.FromId}`, id, 20);
   setMenu(ctx.msg.FromId, MENU.ADMIN_ANSWER_REPORT);
@@ -825,8 +859,7 @@ async function cmdMarkrep(ctx) {
 
 async function cmdBanReport(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_banreport')) return ctx.reply('Нет доступа.');
-  const [targetStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target } = await targetAndRest(ctx);
   if (!target) return ctx.reply(CommandsHelp.banreport);
   const user = db.account(target);
   if (user.ban_report != 0) return ctx.reply(`Доступ к репорту уже ограничен администратором #${user.ban_report}.`);
@@ -839,8 +872,7 @@ async function cmdBanReport(ctx) {
 
 async function cmdUnbanReport(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_unbanreport')) return ctx.reply('Нет доступа.');
-  const [targetStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target } = await targetAndRest(ctx);
   if (!target) return ctx.reply(CommandsHelp.unbanreport);
   const user = db.account(target);
   if (user.ban_report == 0) return ctx.reply('Пользователь уже может отправлять репорты.');
@@ -889,8 +921,7 @@ async function cmdSpam(ctx) {
 
 async function cmdCheck(ctx) {
   if (!isOwner(ctx.msg.FromId)) return ctx.reply('Нет доступа.');
-  const [targetStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target } = await targetAndRest(ctx);
   if (!target) return ctx.reply('Укажите ID пользователя.');
   const store = cache.get('users_online_check') || {};
   if (store[target]) return ctx.reply('Пользователь уже находится в списке.');
@@ -901,8 +932,7 @@ async function cmdCheck(ctx) {
 
 async function cmdUncheck(ctx) {
   if (!isOwner(ctx.msg.FromId)) return ctx.reply('Нет доступа.');
-  const [targetStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target } = await targetAndRest(ctx);
   if (!target) return ctx.reply('Укажите ID пользователя.');
   const store = cache.get('users_online_check') || {};
   if (!store[target]) return ctx.reply('Пользователь не находится в списке.');
@@ -915,8 +945,8 @@ async function cmdUncheck(ctx) {
 async function cmdAgent(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_give') && !isOwner(ctx.msg.FromId))
     return ctx.reply('Нет доступа.');
-  const [targetStr, action] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest } = await targetAndRest(ctx);
+  const action = rest[0];
   if (!target) return ctx.reply(CommandsHelp.sysagent);
 
   if (!action || action === 'info') {
@@ -947,6 +977,7 @@ async function cmdAgent(ctx) {
   if (action === 'add') {
     if (db.admin(target)) return ctx.reply('Данный пользователь уже является частью команды Flux.');
     db.adminReg(target, ctx.msg.FromId, 'agent');
+    for (const [field, val] of Object.entries(STAFF_DEFAULTS.agent || {})) db.adminSetField(target, field, val);
     return ctx.reply('Пользователь был добавлен в список агентов.');
   }
   if (action === 'del' || action === 'remove') {
@@ -960,8 +991,8 @@ async function cmdAgent(ctx) {
 async function cmdSysGive(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_give') && !isOwner(ctx.msg.FromId))
     return ctx.reply('Нет доступа.');
-  const [targetStr, field] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest } = await targetAndRest(ctx);
+  const field = rest[0];
   if (!target || !field) return ctx.reply(CommandsHelp.sysagent);
 
   const adm = db.admin(target);
@@ -981,6 +1012,14 @@ async function cmdQuest(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_getquest')) return ctx.reply('Нет доступа.');
   const key = `target_getquest_${ctx.msg.FromId}`;
   if (cache.get(key)) return ctx.reply(`Вы уже рассматриваете беседу #${cache.get(key)}.<br><br>Используйте команду /work ${cache.get(key)}.`);
+  const openQuest = db.get(
+    `SELECT peer_id FROM peers WHERE sys_mention_worker = @u AND sys_mention_non_active = 0 AND active = 0 LIMIT 1`,
+    { u: ctx.msg.FromId }
+  );
+  if (openQuest) {
+    cache.set(key, openQuest.peer_id, 300);
+    return ctx.reply(`Вы уже рассматриваете беседу #${openQuest.peer_id}.<br><br>Используйте команду /work ${openQuest.peer_id}.`);
+  }
 
   const rows = db.all(`SELECT * FROM peers WHERE active = 0 AND inviter != 0 AND sys_mention_worker = 0 ORDER BY date_last ASC LIMIT 1`);
   if (!rows.length) return ctx.reply('На данный момент нет бесед, которые деактивировали бота.');
@@ -1261,12 +1300,29 @@ async function cmdGetStats(ctx) {
 async function cmdAsync(ctx) {
   if (!isOwner(ctx.msg.FromId)) return ctx.reply('Нет доступа.');
   const [targetStr] = ctx.args;
-  if (targetStr === '-1') return ctx.reply('Синхронизация всех бесед (заглушка).');
-  const target = parseInt(targetStr);
+  if (targetStr === '-1') {
+    const peers = db.all(`SELECT peer_id FROM peers WHERE active = 1`);
+    if (!peers.length) return ctx.reply('Нет активных бесед для синхронизации.');
+    await ctx.reply(`Запущена синхронизация ${peers.length} бесед, пожалуйста подождите...`);
+    let ok = 0, fail = 0;
+    for (const p of peers) {
+      try {
+        const res = await api.getConversationsById(p.peer_id);
+        if (res?.chat_settings) {
+          db.setPeer(p.peer_id, { title: res.chat_settings.title, current_members: res.chat_settings.members_count });
+          ok++;
+        } else fail++;
+      } catch { fail++; }
+      await new Promise(r => setTimeout(r, 350));
+    }
+    return ctx.reply(`Синхронизация завершена: успешно ${ok}, ошибок ${fail}.`);
+  }
+  let target = parseInt(targetStr);
   if (!target) return ctx.reply('Необходимо указать ID беседы, про которую идёт речь.');
+  if (target < 2_000_000_000) target = 2_000_000_000 + target;
 
   const res = await api.getConversationsById(target);
-  if (!res) return ctx.reply('Ошибка получения беседы.');
+  if (!res?.chat_settings) return ctx.reply('Ошибка получения беседы.');
 
   const chat = res.chat_settings;
   db.setPeer(target, { title: chat.title, current_members: chat.members_count });
@@ -1278,10 +1334,10 @@ async function cmdAsync(ctx) {
 // ================ СИСТЕМНЫЕ РОЛИ В БЕСЕДЕ ================
 async function cmdSysrole(ctx) {
   if (!isSysAdmin(ctx.msg.FromId))
-    return ctx.reply('Только Заместитель Директора и выше могут выдавать роли системно.');
+    return ctx.reply('Нет доступа.');
 
-  const [targetStr, roleArg] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest } = await targetAndRest(ctx);
+  const roleArg = rest[0];
   if (!target || !roleArg) return ctx.reply(CommandsHelp.sysrole);
 
   const pr = parseInt(roleArg);
@@ -1295,42 +1351,61 @@ async function cmdSysrole(ctx) {
 
 async function cmdGsysrole(ctx) {
   if (!isSysAdmin(ctx.msg.FromId))
-    return ctx.reply('Только Заместитель Директора и выше могут выдавать роли системно (пулл).');
+    return ctx.reply('Нет доступа.');
 
-  const [targetStr, roleArg] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target, rest } = await targetAndRest(ctx);
+  const roleArg = rest[0];
   if (!target || !roleArg) return ctx.reply(CommandsHelp.gsysrole);
 
   const p = db.peer(ctx.msg.PeerId);
   if (p.in_pool === 0) return ctx.reply('Беседа не в объединении.');
   const peers = db.poolPeers(p.in_pool);
-  if (peers.length <= 1) return ctx.reply('Требуется минимум 2 беседы.');
+  if (!peers.length) return ctx.reply('Беседа не в объединении.');
 
   const pr = parseInt(roleArg);
   if (isNaN(pr) || pr < 0 || pr > 100) return ctx.reply('Приоритет 0-100.');
 
+  let updated = 0;
   for (const peer of peers) {
+    if (!db.peer(peer.peer_id).active && peer.peer_id !== ctx.msg.PeerId) continue;
     db.setPriority(peer.peer_id, target, pr);
+    updated++;
     const nick = (await api.getNames([target]))[target] || 'Пользователь';
     await api.sendMessage(
       peer.peer_id,
       `${api.mention(target, nick)} получил новую роль.<br><br>Название: ${db.roleName(peer.peer_id, pr)}<br>Выдал: Системный Администратор`
     );
   }
+  if (!updated) await ctx.reply('Не удалось выдать роль ни в одной беседе объединения.');
 }
 
 async function cmdStickers(ctx) {
   if (!isOwner(ctx.msg.FromId) && !hasAccess(ctx.msg.FromId, 'access_givevip'))
     return ctx.reply('Нет доступа.');
-  const [targetStr] = ctx.args;
-  const target = await api.resolveId(targetStr);
+  const { target } = await targetAndRest(ctx);
   if (!target || target < 0) return ctx.reply('Необходимо указать ID пользователя.');
 
   const tokenUser = config.tokenUser || '';
   const tokenUserId = config.tokenUserId || 0;
   if (!tokenUser || !tokenUserId) {
-    return ctx.reply('Ошибка обработки запроса. Попробуйте позднее.');
+    return ctx.reply('Для команды /stickers нужен пользовательский токен: задайте VK_USER_TOKEN и VK_USER_ID в .env.');
   }
+
+  const pickItems = (res) => {
+    if (!res) return null;
+    if (Array.isArray(res)) {
+      const withItems = res.find(b => b && Array.isArray(b.items));
+      if (withItems) return withItems.items;
+      if (res.length && res[0] && (res[0].sticker_pack || res[0].id)) return res;
+      return null;
+    }
+    if (Array.isArray(res.items)) return res.items;
+    if (Array.isArray(res.catalogs)) {
+      const c = res.catalogs.find(x => Array.isArray(x.items));
+      return c ? c.items : null;
+    }
+    return null;
+  };
 
   let userStickers = cache.get(`store_cache_${target}`);
   if (!userStickers) {
@@ -1339,10 +1414,8 @@ async function cmdStickers(ctx) {
       user_id: target,
       type: 'stickers',
     });
-    if (!res || res.error || !res[1] || !res[1].items) {
-      return ctx.reply('Ошибка обработки запроса. Попробуйте позднее.');
-    }
-    userStickers = res[1].items;
+    userStickers = pickItems(res);
+    if (!userStickers) return ctx.reply('Не удалось получить каталог стикеров. Проверьте пользовательский токен и его права.');
     cache.set(`store_cache_${target}`, userStickers, 600);
   }
 
@@ -1353,10 +1426,8 @@ async function cmdStickers(ctx) {
       user_id: tokenUserId,
       type: 'stickers',
     });
-    if (!res || res.error || !res[1] || !res[1].items) {
-      return ctx.reply('Ошибка обработки запроса. Попробуйте позднее.');
-    }
-    priceCache = res[1].items;
+    priceCache = pickItems(res);
+    if (!priceCache) return ctx.reply('Не удалось получить цены каталога стикеров. Проверьте пользовательский токен.');
     cache.set('pricestore_cache', priceCache, 1200);
   }
 
@@ -1388,6 +1459,50 @@ async function cmdStickers(ctx) {
   await ctx.reply(text);
 }
 
+// ================ НАПОМИНАНИЯ И АВТОЗАКРЫТИЕ ТИКЕТОВ ================
+export async function tickReports() {
+  try {
+    const open = db.all(`SELECT * FROM reports WHERE closed = 0`);
+    const now = Date.now();
+    for (const r of open) {
+      const last = new Date(String(r.last_activity || '').replace(' ', 'T')).getTime();
+      if (!last) continue;
+      const idleMin = (now - last) / 60_000;
+      if (idleMin >= 24 * 60) {
+        db.reportSetClose(r.id, 1);
+        await api.sendMessage(r.peer_id,
+          `Тикет #${r.id} автоматически закрыт по неактивности (более 24 часов без ответа). Если вопрос остался - создайте новый через /report.`
+        ).catch(() => {});
+        cache.delete(`report_remind_${r.id}`);
+        continue;
+      }
+      if (idleMin >= 30) {
+        const rk = `report_remind_${r.id}`;
+        if (cache.get(rk)) continue;
+        cache.set(rk, 1, 30);
+        const targetId = r.worker || 0;
+        if (targetId) {
+          await api.sendMessage(targetId,
+            `⏰ Напоминание: тикет #${r.id} [${r.category || 'Общее'}] ждёт ответа уже более 30 минут. /getdialog ${r.id}`
+          ).catch(() => {});
+        } else {
+          const admins = new Set(config.owners);
+          for (const a of db.adminsAll()) {
+            if (a.access_reports || a.access_answer) admins.add(a.user_id);
+          }
+          for (const uid of admins) {
+            await api.sendMessage(uid,
+              `⏰ Тикет #${r.id} [${r.category || 'Общее'}] не взят в работу более 30 минут. /getreport ${r.id}`
+            ).catch(() => {});
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.error('[REPORT TICK]', e.message);
+  }
+}
+
 // ================ ШАГ ОТВЕТА НА ТИКЕТ ================
 export async function answerTicketStep(msg) {
   const id = cache.get(`answer_ticket_${msg.FromId}`);
@@ -1405,18 +1520,39 @@ export async function answerTicketStep(msg) {
     });
   }
 
-  if (msg.Text === 'exit' || msg.Text === '/exit' || msg.Text === 'answer' || msg.Text === '/answer') {
+  const exitText = (msg.Text || '').trim().toLowerCase();
+  if (exitText === 'exit' || exitText === '/exit' || exitText === 'answer' || exitText === '/answer') {
     setMenu(msg.FromId, MENU.NIL);
     return api.sendMessage(msg.PeerId, 'Вы вернулись обратно в диалог с ботом. Сообщения больше не отправляются в тикет. Не забудьте закрыть его (/close)', {
       replyTo: msg.ConversationMessageId,
     });
   }
 
-  db.reportAddMessage(id, msg.FromId, msg.Text, true);
+  const adminAtts = [];
+  for (const a of (msg.Attachments || [])) {
+    if (a.type === 'photo' && a.photo) {
+      adminAtts.push({
+        info: {
+          type: 'photo', access_key: a.photo.access_key || null, photo_id: a.photo.id,
+          photo_album_id: a.photo.album_id || null, photo_owner_id: a.photo.owner_id || null,
+          photo_user_id: a.photo.user_id || null, photo_text: a.photo.text || 'Фото'
+        },
+        attach: `photo${a.photo.owner_id}_${a.photo.id}${a.photo.access_key ? '_' + a.photo.access_key : ''}`
+      });
+    } else if (a.type === 'doc' && a.doc) {
+      adminAtts.push({ info: { type: 'doc', photo_text: a.doc.title || 'Документ' }, attach: `doc${a.doc.owner_id}_${a.doc.id}` });
+    } else if (a.type === 'voice' && a.voice) {
+      adminAtts.push({ info: { type: 'voice', photo_text: 'Голосовое' }, attach: `audio_message${a.voice.owner_id}_${a.voice.id}` });
+    }
+  }
+  const reportMsgId = db.reportAddMessage(id, msg.FromId, msg.Text || '[вложение]', true, adminAtts.length ? 1 : 0);
+  for (const a of adminAtts) db.reportAttachmentAdd(r.peer_id, id, reportMsgId, msg.FromId, a.info);
+  db.exec(`UPDATE reports SET last_activity = @d WHERE id = @id`, { d: nowStr(), id });
   const adminNick = (await api.getNames([msg.FromId]))[msg.FromId] || 'Админ';
+  const attachStr = adminAtts.map(a => a.attach).filter(Boolean).join(',');
   await api.sendMessage(r.peer_id,
-    `---------------<br>[id${r.from_id}|Ваш] тикет #${id} был обновлен.<br><br>💭 Сообщение ${adminNick}:<br>${msg.Text}<br><br>Ваш тикет всё ещё открыт. Если вы хотите отправить сообщение - используйте команду /report<br>---------------`,
-    { disable_mentions: false }
+    `---------------<br>[id${r.from_id}|Ваш] тикет #${id} был обновлен.<br><br>💭 Сообщение ${adminNick}:<br>${msg.Text || ''}<br><br>Ваш тикет всё ещё открыт. Если вы хотите отправить сообщение - используйте команду /report<br>---------------`,
+    { disable_mentions: false, attachment: attachStr || undefined }
   );
   await api.sendMessage(msg.PeerId, 'Сообщение отправлено в тикет.', {
     replyTo: msg.ConversationMessageId,

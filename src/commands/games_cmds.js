@@ -1,9 +1,14 @@
 import { db } from '../db/database.js';
 import * as api from '../vk/api.js';
 import { config } from '../../config.js';
-import { formatMoney, formatEuro, formatDoll, parseMoney, nowStr, formatDate } from '../core/utils.js';
+import { formatMoney, formatEuro, formatDoll, parseMoney, nowStr, formatDate, addMinutes } from '../core/utils.js';
 import { CommandsHelp } from '../data/commandsList.js';
 import { cache } from '../core/cache.js';
+import { splitTarget } from '../core/cmdChecker.js';
+import {
+  awardAchievement, listAchievements, ACHIEVEMENTS,
+  ensureDailyQuest, dailyQuestText, claimDailyQuest, addDailyProgress
+} from '../core/economy.js';
 
 // ============ Магазин: реальные списки ============
 const SHOPS = {
@@ -118,7 +123,7 @@ const cmds = {
       return ctx.reply('Упс! На Вашем счету с рублями недостаточно средств!<br><br>💴 Рублей на счету: ' + formatMoney(a.rubs));
     }
 
-    const chanseX5 = a.chanse_kazino || 5;
+    const chanseX5 = a.chanse_kazino ?? 5;
     const randChanse = Math.floor(Math.random() * 100) + 1;
     let resultWin = 0;
     let resultText = `Ваша ставка: ${formatMoney(bet)}<br>`;
@@ -148,6 +153,9 @@ const cmds = {
 
     const newBal = a.rubs + resultWin;
     db.setAccount(ctx.msg.FromId, { rubs: newBal });
+    addDailyProgress(ctx.msg.FromId, 'casino');
+    if (resultWin >= bet * 4) awardAchievement(ctx.msg.FromId, 'first_win', ctx.msg.PeerId);
+    if (newBal >= 1_000_000) awardAchievement(ctx.msg.FromId, 'millionaire', ctx.msg.PeerId);
 
     const bet15 = Math.floor(bet * 1.5);
     const bet05 = Math.floor(bet * 0.5);
@@ -185,7 +193,7 @@ const cmds = {
       const color = randStav === 1 ? 'красный' : 'чёрный';
       resultText += '😫 Вы проиграли ' + formatMoney(bet) + ' (x0 - ' + color + ')!';
     } else {
-      const chanseX5 = a.chanse_kazino || 5;
+      const chanseX5 = a.chanse_kazino ?? 5;
       const randChanse = Math.floor(Math.random() * 100) + 1;
       if (randChanse < chanseX5) {
         resultWin = bet * 5;
@@ -207,6 +215,8 @@ const cmds = {
 
     const newBal = a.rubs + resultWin;
     db.setAccount(ctx.msg.FromId, { rubs: newBal });
+    addDailyProgress(ctx.msg.FromId, 'slot');
+    if (newBal >= 1_000_000) awardAchievement(ctx.msg.FromId, 'millionaire', ctx.msg.PeerId);
 
     const bet15 = Math.floor(bet * 1.5);
     const bet05 = Math.floor(bet * 0.5);
@@ -224,8 +234,9 @@ const cmds = {
   // ============ PAY ============
   async pay(ctx) {
     const a = db.account(ctx.msg.FromId);
-    const [targetStr, sumArg] = ctx.args;
-    const target = await api.resolveId(ctx.msg.ReplyMessage?.from_id || targetStr);
+    const { targetId, targetStr, rest } = splitTarget(ctx.msg, ctx.args);
+    const target = targetId || await api.resolveId(targetStr);
+    const sumArg = rest[0];
     if (!target) return ctx.reply('Для передачи денег необходимо указать ID пользователя. Используйте: /pay [ID] [деньги]');
     if (target === ctx.msg.FromId) return ctx.reply('Для передачи денег необходимо указать ID пользователя. Используйте: /pay [ID] [деньги]');
     if (target < 0) return ctx.reply('Введён неправильный ID пользователя.');
@@ -237,6 +248,7 @@ const cmds = {
     const targetA = db.account(target);
     db.setAccount(ctx.msg.FromId, { rubs: a.rubs - finalAmount });
     db.setAccount(target, { rubs: targetA.rubs + finalAmount });
+    addDailyProgress(ctx.msg.FromId, 'pay');
     const names = await api.getNames([target]);
     await ctx.reply(`Вы перевели ${api.mention(target, names[target] || 'получателю')} ${formatMoney(finalAmount)}<br><br>💴 Рублей на счету: ${formatMoney(a.rubs - finalAmount)}`);
     return true;
@@ -246,28 +258,48 @@ const cmds = {
 
   // ============ ТОП (как в C# game_cmd_toprating) ============
   async топ(ctx) {
-    const rows = db.topRating(15);
+    const perPage = 10;
+    const page = Math.max(1, parseInt(ctx.args[0]) || 1);
+    const rows = db.topRating(200);
     if (!rows.length) return ctx.reply('Информация о лучших игроках не найдена.');
-    const names = await api.getNames(rows.map(r => r.userid));
-    let text = '👑 Список лучших игроков по рейтингу:<br><br>';
-    rows.forEach((r, i) => {
-      text += `${i + 1}. ${api.mention(r.userid, names[r.userid] || 'Пользователь')} — ${r.rating} ⚖<br>`;
+    const total = Math.ceil(rows.length / perPage) || 1;
+    const pageRows = rows.slice((page - 1) * perPage, page * perPage);
+    const names = await api.getNames(pageRows.map(r => r.userid));
+    let text = `👑 Список лучших игроков по рейтингу (стр. ${page}/${total}):<br><br>`;
+    pageRows.forEach((r, i) => {
+      text += `${(page - 1) * perPage + i + 1}. ${api.mention(r.userid, names[r.userid] || 'Пользователь')} - ${r.rating} ⚖<br>`;
     });
-    const kb = api.keyboard([[{ label: 'рубли', command: 'toprub 1', color: 'positive' }]]);
+    const nav = [];
+    if (page > 1) nav.push({ label: '◀ Назад', command: `top ${page - 1}`, color: 'secondary' });
+    if (page < total) nav.push({ label: 'Вперёд ▶', command: `top ${page + 1}`, color: 'secondary' });
+    const kbRows = [];
+    if (nav.length) kbRows.push(nav);
+    kbRows.push([{ label: 'рубли', command: 'toprub 1', color: 'positive' }]);
+    const kb = api.keyboard(kbRows);
     await ctx.reply(text, { keyboard: kb });
     return true;
   },
 
   // ============ ТОПРУБ (как в C# game_cmd_toprub) ============
   async топруб(ctx) {
-    const rows = db.topRubs(15);
+    const perPage = 10;
+    const page = Math.max(1, parseInt(ctx.args[0]) || 1);
+    const rows = db.topRubs(200);
     if (!rows.length) return ctx.reply('Информация о лучших игроках не найдена.');
-    const names = await api.getNames(rows.map(r => r.userid));
-    let text = '💎 Список лучших игроков по рублям:<br><br>';
-    rows.forEach((r, i) => {
-      text += `${i + 1}. ${api.mention(r.userid, names[r.userid] || 'Пользователь')} — ${formatMoney(r.rubs)}<br>`;
+    const total = Math.ceil(rows.length / perPage) || 1;
+    const pageRows = rows.slice((page - 1) * perPage, page * perPage);
+    const names = await api.getNames(pageRows.map(r => r.userid));
+    let text = `💎 Список лучших игроков по рублям (стр. ${page}/${total}):<br><br>`;
+    pageRows.forEach((r, i) => {
+      text += `${(page - 1) * perPage + i + 1}. ${api.mention(r.userid, names[r.userid] || 'Пользователь')} - ${formatMoney(r.rubs)}<br>`;
     });
-    const kb = api.keyboard([[{ label: 'рейтинг', command: 'top 1', color: 'positive' }]]);
+    const nav = [];
+    if (page > 1) nav.push({ label: '◀ Назад', command: `toprub ${page - 1}`, color: 'secondary' });
+    if (page < total) nav.push({ label: 'Вперёд ▶', command: `toprub ${page + 1}`, color: 'secondary' });
+    const kbRows = [];
+    if (nav.length) kbRows.push(nav);
+    kbRows.push([{ label: 'рейтинг', command: 'top 1', color: 'positive' }]);
+    const kb = api.keyboard(kbRows);
     await ctx.reply(text, { keyboard: kb });
     return true;
   },
@@ -288,7 +320,7 @@ const cmds = {
     };
 
     if (!category) {
-      const cats = Object.keys(SHOPS).map(k => `— ${k}`).join('<br>');
+      const cats = Object.keys(SHOPS).map(k => `- ${k}`).join('<br>');
       return ctx.reply('🛒 Категории:<br><br>' + cats + '<br><br>Пример: !shop cars');
     }
     const info = map[category];
@@ -312,14 +344,114 @@ const cmds = {
     db.exec(`INSERT INTO property (user_id) VALUES (@u) ON CONFLICT(user_id) DO NOTHING`, { u: ctx.msg.FromId });
     db.exec(`UPDATE property SET ${info.field} = @id WHERE user_id = @u`, { id: item.id, u: ctx.msg.FromId });
     if (a.level === 1 && category === 'cars') db.setAccount(ctx.msg.FromId, { level: 2 });
+    addDailyProgress(ctx.msg.FromId, 'shop');
+    if (category === 'cars') awardAchievement(ctx.msg.FromId, 'first_car', ctx.msg.PeerId);
+    if (category === 'houses') awardAchievement(ctx.msg.FromId, 'homeowner', ctx.msg.PeerId);
+    if (newBal >= 1_000_000) awardAchievement(ctx.msg.FromId, 'millionaire', ctx.msg.PeerId);
     await ctx.reply(`🚀 Вы успешно купили '${item.name}'.<br><br>💰 Ваш новый баланс: ${formatMoney(newBal)}`);
+    return true;
+  },
+
+  // ============ ПРОДАЖА ИМУЩЕСТВА ============
+  async продатьимущество(ctx) {
+    const map = {
+      cars: 'car', boats: 'boat', airplanes: 'airplane', helicopters: 'helicopter',
+      houses: 'house', smartphones: 'smartphone', computers: 'computer',
+    };
+    const p = db.get(`SELECT * FROM property WHERE user_id = @u`, { u: ctx.msg.FromId });
+    const cat = (ctx.args[0] || '').toLowerCase();
+    if (!cat) {
+      let text = '🏷 Ваше имущество для продажи (60% от цены):<br><br>';
+      let any = false;
+      if (p) {
+        const titles = { cars: 'Автомобиль', boats: 'Яхта', airplanes: 'Самолет', helicopters: 'Вертолет', houses: 'Дом', smartphones: 'Телефон', computers: 'Компьютер' };
+        for (const [c, f] of Object.entries(map)) {
+          const item = getItem(c, p[f]);
+          if (item) {
+            any = true;
+            text += `- ${c}: ${item.name} → ${formatMoney(Math.floor(item.price * 0.6))}<br>`;
+          }
+        }
+      }
+      if (!any) return ctx.reply('У вас нет имущества для продажи.');
+      return ctx.reply(text + '<br>Продать: !sellprop [категория]');
+    }
+    const field = map[cat];
+    if (!field) return ctx.reply('Неизвестная категория. Пример: !sellprop cars');
+    if (!p || !p[field]) return ctx.reply('У вас нет имущества в этой категории.');
+    const item = getItem(cat, p[field]);
+    if (!item) return ctx.reply('Предмет не найден.');
+    const sellPrice = Math.floor(item.price * 0.6);
+    db.exec(`UPDATE property SET ${field} = 0 WHERE user_id = @u`, { u: ctx.msg.FromId });
+    const acc = db.account(ctx.msg.FromId);
+    db.setAccount(ctx.msg.FromId, { rubs: acc.rubs + sellPrice });
+    await ctx.reply(`🏷 Вы продали '${item.name}' за ${formatMoney(sellPrice)}.<br>💰 Баланс: ${formatMoney(acc.rubs + sellPrice)}`);
+    return true;
+  },
+
+  // ============ БАНК ============
+  async банк(ctx) {
+    const a = db.account(ctx.msg.FromId);
+    const sub = (ctx.args[0] || '').toLowerCase();
+    const bank = a.bank || 0;
+    if (!sub || ['инфо', 'info', 'баланс'].includes(sub)) {
+      return ctx.reply(
+        `🏦 Ваш банковский вклад: ${formatMoney(bank)}<br>` +
+        `Ставка: 2% в сутки (начисление автоматически).<br>` +
+        `Дата последнего начисления: ${a.bank_date ? formatDate(a.bank_date) : '-'}<br><br>` +
+        `Команды: /bank put [сумма], /bank take [сумма|все]`
+      );
+    }
+    const amountRaw = ctx.args[1];
+    const amount = /все|всё/i.test(amountRaw || '') ? (sub.startsWith('сн') || sub.startsWith('take') || sub === 'вывести' ? bank : a.rubs) : parseMoney(amountRaw);
+    if (!amount || amount <= 0) return ctx.reply('Укажите положительную сумму. Пример: /bank put 1000');
+    if (['put', 'положить', 'вклад', 'вложить'].includes(sub)) {
+      if (amount > a.rubs) return ctx.reply('Недостаточно средств. Баланс: ' + formatMoney(a.rubs));
+      db.setAccount(ctx.msg.FromId, {
+        rubs: a.rubs - amount,
+        bank: bank + amount,
+        bank_date: bank > 0 && a.bank_date ? a.bank_date : nowStr()
+      });
+      awardAchievement(ctx.msg.FromId, 'banker', ctx.msg.PeerId);
+      return ctx.reply(`🏦 Вы положили ${formatMoney(amount)} на вклад. Вклад: ${formatMoney(bank + amount)}`);
+    }
+    if (['take', 'снять', 'вывести'].includes(sub)) {
+      if (amount > bank) return ctx.reply('На вкладе недостаточно средств. Вклад: ' + formatMoney(bank));
+      db.setAccount(ctx.msg.FromId, { rubs: a.rubs + amount, bank: bank - amount });
+      return ctx.reply(`🏦 Вы сняли ${formatMoney(amount)} со вклада. Вклад: ${formatMoney(bank - amount)}<br>💰 Баланс: ${formatMoney(a.rubs + amount)}`);
+    }
+    return ctx.reply('Команды банка: /bank put [сумма], /bank take [сумма|все], /bank info');
+  },
+
+  // ============ ЕЖЕДНЕВНЫЙ КВЕСТ ============
+  async ежедневка(ctx) {
+    const q = ensureDailyQuest(ctx.msg.FromId);
+    const sub = (ctx.args[0] || '').toLowerCase();
+    if (['забрать', 'claim', 'награда'].includes(sub)) {
+      const res = claimDailyQuest(ctx.msg.FromId);
+      if (res.ok) return ctx.reply(`✅ Ежедневный квест выполнен! Награда: ${formatMoney(res.quest.reward)}`);
+      if (res.reason === 'already') return ctx.reply('Награда за сегодняшний квест уже получена. Новый квест появится завтра.');
+      return ctx.reply(`Квест ещё не выполнен: ${dailyQuestText(res.quest)}`);
+    }
+    return ctx.reply(`📜 Ежедневный квест: ${dailyQuestText(q)}<br><br>Когда выполните - напишите !ежедневка забрать`);
+  },
+
+  // ============ ДОСТИЖЕНИЯ ============
+  async достижения(ctx) {
+    const owned = new Map(listAchievements(ctx.msg.FromId).map(a => [a.code, a]));
+    let text = '🏆 Достижения:<br><br>';
+    for (const [code, info] of Object.entries(ACHIEVEMENTS)) {
+      const have = owned.get(code);
+      text += `${have ? '✅' : '🔒'} ${info.name} - ${info.desc}${have ? ` (${formatDate(have.date_get)})` : ''}<br>`;
+    }
+    await ctx.reply(text);
     return true;
   },
 
   // ============ ИМУЩЕСТВО (как в C# game_cmd_property) ============
   async property(ctx) {
     const p = db.get(`SELECT * FROM property WHERE user_id = @u`, { u: ctx.msg.FromId });
-    if (!p) return ctx.reply('К сожалению, у вас нет никакого имущества. Вы можете купить его — !магазин');
+    if (!p) return ctx.reply('К сожалению, у вас нет никакого имущества. Вы можете купить его - !магазин');
     const map = {
       cars: 'car', boats: 'boat', airplanes: 'airplane', helicopters: 'helicopter',
       houses: 'house', smartphones: 'smartphone', computers: 'computer',
@@ -331,10 +463,10 @@ const cmds = {
     for (const [cat, field] of Object.entries(map)) {
       const item = getItem(cat, p[field]);
       const val = item ? item.name : 'нет';
-      text += `${emojis[field]} ${names[field]} — ${val}<br>`;
+      text += `${emojis[field]} ${names[field]} - ${val}<br>`;
       if (item) has = true;
     }
-    if (!has) return ctx.reply('К сожалению, у вас нет никакого имущества. Вы можете купить его — !магазин');
+    if (!has) return ctx.reply('К сожалению, у вас нет никакого имущества. Вы можете купить его - !магазин');
     await ctx.reply(text);
     return true;
   },
@@ -348,10 +480,10 @@ const cmds = {
       const kb = api.keyboard([[{ label: 'РАЗВОД', command: 'divorce', color: 'negative' }]]);
       return ctx.reply('Вы уже состоите в браке. Используйте !развестись для развода, либо нажмите на кнопку ниже.', { keyboard: kb });
     }
+    if (target < 0) return ctx.reply('Заключить брак с сообществом нельзя.');
     const targetUser = db.member(ctx.msg.PeerId, target);
     if (!targetUser) return ctx.reply('К сожалению, указанный пользователь не найден.');
     if (getMarriage(ctx.msg.PeerId, target)) return ctx.reply('Пользователь уже состоит в браке.');
-    if (target < 0) return ctx.reply('Заключить брак с сообществом нельзя.');
 
     cache.set(`marry_offer_${ctx.msg.FromId}`, target, 5);
     const kb = api.keyboard([[
@@ -360,7 +492,7 @@ const cmds = {
     ]]);
     const names = await api.getNames([target, ctx.msg.FromId]);
     await ctx.reply(
-      `${api.mention(target, names[target] || 'Пользователь')}, согласны ли Вы вступить в брак с ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || 'Пользователем')}?<br><br>💞 Если да, то просто нажмите на зелёную кнопку. Если нет — на красную.`,
+      `${api.mention(target, names[target] || 'Пользователь')}, согласны ли Вы вступить в брак с ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || 'Пользователем')}?<br><br>💞 Если да, то просто нажмите на зелёную кнопку. Если нет - на красную.`,
       { keyboard: kb, disable_mentions: false }
     );
     return true;
@@ -374,17 +506,20 @@ const cmds = {
       const kb = api.keyboard([[{ label: 'РАЗВОД', command: 'divorce', color: 'negative' }]]);
       return ctx.reply('Вы уже состоите в браке. Используйте !развестись для развода, либо нажмите на кнопку ниже.', { keyboard: kb });
     }
+    if (target < 0) return ctx.reply('Заключить брак с сообществом нельзя.');
     const targetUser = db.member(ctx.msg.PeerId, target);
     if (!targetUser) return ctx.reply('К сожалению, указанный пользователь не найден.');
     if (getMarriage(ctx.msg.PeerId, target)) return ctx.reply('Пользователь уже состоит в браке.');
-    if (target < 0) return ctx.reply('Заключить брак с сообществом нельзя.');
 
     const offer = cache.get(`marry_offer_${target}`);
     if (!offer || offer !== ctx.msg.FromId) return ctx.reply('Этот пользователь не предлагал вам вступить в брак, либо прошло более пяти минут.');
 
     db.exec(`INSERT INTO marriages (peer_id, husband, wife) VALUES (@p, @h, @w)`, { p: ctx.msg.PeerId, h: target, w: ctx.msg.FromId });
+    cache.delete(`marry_offer_${target}`);
+    awardAchievement(target, 'married', ctx.msg.PeerId);
+    awardAchievement(ctx.msg.FromId, 'married', ctx.msg.PeerId);
     const names = await api.getNames([target, ctx.msg.FromId]);
-    await ctx.reply(`💘 ${api.mention(target, names[target] || '—')} и ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '—')} заключили брачный союз! 💘`, { disable_mentions: false });
+    await ctx.reply(`💘 ${api.mention(target, names[target] || '-')} и ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '-')} заключили брачный союз! 💘`, { disable_mentions: false });
     return true;
   },
 
@@ -395,7 +530,7 @@ const cmds = {
     const offer = cache.get(`marry_offer_${target}`);
     if (!offer || offer !== ctx.msg.FromId) return ctx.reply('Этот пользователь не предлагал вам вступить в брак, либо прошло более пяти минут.');
     const names = await api.getNames([target, ctx.msg.FromId]);
-    await ctx.reply(`💔 ${api.mention(target, names[target] || '—')}, ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '—')} отказался(ась) вступать в брачный союз..`, { disable_mentions: false });
+    await ctx.reply(`💔 ${api.mention(target, names[target] || '-')}, ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '-')} отказался(ась) вступать в брачный союз..`, { disable_mentions: false });
     cache.delete(`marry_offer_${target}`);
     return true;
   },
@@ -405,7 +540,7 @@ const cmds = {
     if (!m) return ctx.reply('Вы не находитесь в браке.');
     const targetId = m.husband === ctx.msg.FromId ? m.wife : m.husband;
     const names = await api.getNames([targetId, ctx.msg.FromId]);
-    await ctx.reply(`💔 ${api.mention(targetId, names[targetId] || '—')} и ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '—')} развелись.. 💔`, { disable_mentions: false });
+    await ctx.reply(`💔 ${api.mention(targetId, names[targetId] || '-')} и ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '-')} развелись.. 💔`, { disable_mentions: false });
     db.exec(`DELETE FROM marriages WHERE peer_id = @p AND (husband = @h OR wife = @w)`, { p: ctx.msg.PeerId, h: ctx.msg.FromId, w: ctx.msg.FromId });
     return true;
   },
@@ -417,7 +552,7 @@ const cmds = {
     const names = await api.getNames(ids);
     let text = 'Список зарегистрированных браков в этой беседе:<br><br>';
     rows.forEach((r, i) => {
-      text += `💞 ${i + 1}. ${api.mention(r.husband, names[r.husband] || '—')} ❤ ${api.mention(r.wife, names[r.wife] || '—')}<br>`;
+      text += `💞 ${i + 1}. ${api.mention(r.husband, names[r.husband] || '-')} ❤ ${api.mention(r.wife, names[r.wife] || '-')}<br>`;
     });
     await ctx.reply(text);
     return true;
@@ -427,13 +562,14 @@ const cmds = {
   async рабы(ctx) {
     const [targetStr] = ctx.args;
     const owner = targetStr ? await api.resolveId(targetStr) : ctx.msg.FromId;
+    if (!owner) return ctx.reply('Пользователь не найден.');
     const slaves = getSlaves(owner);
     const myOwner = getSlave(owner);
 
     let text = '';
     if (myOwner && myOwner.owner) {
       const names = await api.getNames([myOwner.owner]);
-      text += `Владелец пользователя: ${api.mention(myOwner.owner, names[myOwner.owner] || '—')}<br>`;
+      text += `Владелец пользователя: ${api.mention(myOwner.owner, names[myOwner.owner] || '-')}<br>`;
     } else if (owner === ctx.msg.FromId) text += 'Вы свободны.<br>';
     else text += 'Пользователь свободен.<br>';
 
@@ -448,7 +584,7 @@ const cmds = {
     text += (owner !== ctx.msg.FromId ? "У пользователя в рабстве '" : "У вас в рабстве '") + slaves.length + "' человек:<br><br>";
     slaves.forEach((s, i) => {
       const armour = s.armour && new Date(s.armour) > new Date() ? `Нельзя купить до ${formatDate(s.armour)}.` : '';
-      text += `${i + 1}. ${api.mention(s.user_id, names[s.user_id] || '—')} — ${s.job} (${formatMoney(s.job_pay)} в час). Стоимость: ${formatMoney(s.cost)}. ${armour}<br>`;
+      text += `${i + 1}. ${api.mention(s.user_id, names[s.user_id] || '-')} - ${s.job} (${formatMoney(s.job_pay)} в час). Стоимость: ${formatMoney(s.cost)}. ${armour}<br>`;
     });
     await ctx.reply(text + '<br><br>Купите рабов: /купитьраба (/buyslave)<br>Продайте рабов: /продатьраба (/sellslave)<br>Назначьте работу: /датьработу<br>Прокачайте раба: /прокачатьраба<br>Накиньте цепи на раба: /цепи');
     return true;
@@ -461,6 +597,7 @@ const cmds = {
 
     const slave = getSlave(target);
     if (!slave) return ctx.reply('Пользователь не найден.');
+    if (slave.owner === ctx.msg.FromId) return ctx.reply('Этот пользователь уже принадлежит вам.');
     if (slave.armour && new Date(slave.armour) > new Date()) return ctx.reply('Вы не можете купить пользователя, поскольку он имеет цепи до ' + formatDate(slave.armour) + '.');
 
     const a = db.account(ctx.msg.FromId);
@@ -470,11 +607,12 @@ const cmds = {
     const oldOwner = slave.owner;
     db.setAccount(ctx.msg.FromId, { rubs: a.rubs - slave.cost });
     db.exec(`UPDATE slaves SET owner = @o, cost = @c WHERE user_id = @u`, { o: ctx.msg.FromId, c: Math.floor(slave.cost * 1.3), u: target });
+    awardAchievement(ctx.msg.FromId, 'slave_owner', ctx.msg.PeerId);
 
     const names = await api.getNames([target, ctx.msg.FromId]);
-    await ctx.reply(`${api.mention(target, names[target] || '—')} получил нового владельца.<br>Новый владелец: ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '—')}`, { disable_mentions: false });
+    await ctx.reply(`${api.mention(target, names[target] || '-')} получил нового владельца.<br>Новый владелец: ${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '-')}`, { disable_mentions: false });
     if (oldOwner) {
-      await api.sendMessage(oldOwner, `${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '—')} выкупил у вас ${api.mention(target, names[target] || '—')}.`).catch(()=>{});
+      await api.sendMessage(oldOwner, `${api.mention(ctx.msg.FromId, names[ctx.msg.FromId] || '-')} выкупил у вас ${api.mention(target, names[target] || '-')}.`).catch(()=>{});
     }
     return true;
   },
@@ -491,7 +629,7 @@ const cmds = {
     db.setAccount(ctx.msg.FromId, { rubs: a.rubs + cost });
     db.exec(`UPDATE slaves SET owner = 0 WHERE user_id = @u`, { u: target });
     const names = await api.getNames([ctx.msg.FromId, target]);
-    await ctx.reply(`${names[ctx.msg.FromId] || '—'} продал ${names[target] || '—'}.`, { disable_mentions: false });
+    await ctx.reply(`${names[ctx.msg.FromId] || '-'} продал ${names[target] || '-'}.`, { disable_mentions: false });
     return true;
   },
 
@@ -518,17 +656,18 @@ const cmds = {
   },
 
   async slavepay(ctx) {
-    const slave = getSlave(ctx.msg.FromId);
-    if (slave.date_last_zp && new Date(slave.date_last_zp) > new Date(Date.now() - 3600_000))
-      return ctx.reply('Вы уже собирали прибыль. Следующий раз будет доступен: ' + formatDate(new Date(new Date(slave.date_last_zp).getTime() + 3600_000).toISOString()));
-
     const slaves = getSlaves(ctx.msg.FromId);
     if (!slaves.length) return ctx.reply('Вы не имеете своих рабов.<br>Купите рабов: /купитьраба (/buyslave)');
+    const key = `slavepay_${ctx.msg.FromId}`;
+    const last = cache.get(key);
+    if (last && Date.now() - last < 3600_000)
+      return ctx.reply('Вы уже собирали прибыль. Следующий раз будет доступен: ' + formatDate(new Date(last + 3600_000).toISOString()));
+
     let sum = 0;
     for (const s of slaves) sum += s.job_pay;
     const a = db.account(ctx.msg.FromId);
     db.setAccount(ctx.msg.FromId, { rubs: a.rubs + sum });
-    db.exec(`UPDATE slaves SET date_last_zp = @d WHERE user_id = @u`, { d: nowStr(), u: ctx.msg.FromId });
+    cache.set(key, Date.now(), 60);
     await ctx.reply(`Вы успешно получили ${formatMoney(sum)}.<br>Следующий раз доступен ${formatDate(new Date(Date.now() + 3600_000).toISOString())}`);
     return true;
   },
@@ -544,8 +683,9 @@ const cmds = {
     db.setAccount(ctx.msg.FromId, { rubs: a.rubs - slave.cost });
     db.exec(`UPDATE slaves SET owner = 0 WHERE user_id = @u`, { u: ctx.msg.FromId });
     const names = await api.getNames([ctx.msg.FromId, oldOwner]);
-    await ctx.reply(`${names[ctx.msg.FromId]} больше не раб ${names[oldOwner] || '—'}.`, { disable_mentions: false });
-    if (oldOwner) await api.sendMessage(oldOwner, `${names[ctx.msg.FromId]} выкупился.`).catch(()=>{});
+    const myName = names[ctx.msg.FromId] || 'Пользователь';
+    await ctx.reply(`${myName} больше не раб ${names[oldOwner] || '-'}.`, { disable_mentions: false });
+    if (oldOwner) await api.sendMessage(oldOwner, `${myName} выкупился.`).catch(()=>{});
     return true;
   },
 
@@ -560,8 +700,8 @@ const cmds = {
     if (a.accept_ls !== 1) return ctx.reply('Я не могу писать вам личные сообщения.<br>🌐 Перейдите ко мне на страницу, напишите мне в личные сообщения и попробуйте ещё раз.');
     db.exec(`UPDATE slaves SET job = @j WHERE user_id = @u`, { j: job, u: target });
     const names = await api.getNames([ctx.msg.FromId, target]);
-    await ctx.reply(`${names[target] || '—'} получил новую работу`, { disable_mentions: false });
-    if (target) await api.sendMessage(target, `${names[ctx.msg.FromId]} назначил вам работу '${job}'.`).catch(()=>{});
+    await ctx.reply(`${names[target] || '-'} получил новую работу`, { disable_mentions: false });
+    if (target) await api.sendMessage(target, `${names[ctx.msg.FromId] || 'Владелец'} назначил вам работу '${job}'.`).catch(()=>{});
     return true;
   },
 
@@ -574,9 +714,9 @@ const cmds = {
     if (slave.armour && new Date(slave.armour) > new Date()) return ctx.reply('Пользователь уже имеет цепи до ' + formatDate(slave.armour) + '.');
 
     const my = getSlave(ctx.msg.FromId);
-    if (my.armours < 1) return ctx.reply("Вы не имеете цепей. Их можно получить прокручивая рулетку в комментариях под любым постом группы, где не раздаются другие призы.<br>Просто напишите 'Рулетка' без кавычек.");
+    if (!my || my.armours < 1) return ctx.reply("Вы не имеете цепей. Их можно получить прокручивая рулетку в комментариях под любым постом группы, где не раздаются другие призы.<br>Просто напишите 'Рулетка' без кавычек.");
     db.exec(`UPDATE slaves SET armours = armours - 1 WHERE user_id = @u`, { u: ctx.msg.FromId });
-    db.exec(`UPDATE slaves SET armour = @d WHERE user_id = @u`, { d: new Date(Date.now() + 12 * 3600_000).toISOString().slice(0, 19).replace('T', ' '), u: target });
+    db.exec(`UPDATE slaves SET armour = @d WHERE user_id = @u`, { d: addMinutes(720), u: target });
     await ctx.reply('Теперь ваш раб будет под защитой 12 часов.');
     return true;
   },
@@ -598,10 +738,13 @@ const cmds = {
 
   async transfertwo(ctx) {
     const amount = parseMoney(ctx.args[0]);
+    if (amount <= 0) return ctx.reply('Укажите положительную сумму для обмена.');
+    if (amount < 50) return ctx.reply('Минимальная сумма для перевода - 50 евро.');
     const a = db.account(ctx.msg.FromId);
     if (a.euros < amount) return ctx.reply('У Вас недостаточно средств для проведения данной операции.<br><br>💴 Евро на счету: ' + formatEuro(a.euros));
     const rubs = Math.floor(amount * config.euroCourse);
     db.setAccount(ctx.msg.FromId, { euros: a.euros - amount, rubs: a.rubs + rubs });
+    cache.delete(`transfer_${ctx.msg.FromId}`);
     await ctx.reply(`Вы потратили ${formatEuro(amount)} по курсу €1 = ${config.euroCourse}₽<br>Приобретено ${rubs} рублей.<br><br>💴 На вашем счету с рублями: ${formatMoney(a.rubs + rubs)}`);
     return true;
   },
@@ -613,22 +756,28 @@ const cmds = {
     const c = db.get(`SELECT * FROM countries WHERE id = @id`, { id: a.country });
     if (!c) return ctx.reply('Страна не найдена.');
     const names = await api.getNames([c.owner]);
-    await ctx.reply(`💫 ID страны: ${c.id}<br>🌍 Полное название: ${c.name}<br>💴 Казна (рубли): ${formatMoney(c.rubles)}<br>🔱 Президент: ${api.mention(c.owner, names[c.owner] || '—')}<br>🐩 Численность: ${c.members}<br>🌏 Площадь: ${c.area} км²<br>💸 Подоходный налог: ${c.tax_income}%<br>💸 Налог на добавленную стоимость: ${c.tax_vat}%<br>💸 Имущественный налог: ${c.tax_services}%<br>💸 Налог на казино: ${c.tax_kazino}%`);
+    await ctx.reply(`💫 ID страны: ${c.id}<br>🌍 Полное название: ${c.name}<br>💴 Казна (рубли): ${formatMoney(c.rubles)}<br>🔱 Президент: ${api.mention(c.owner, names[c.owner] || '-')}<br>🐩 Численность: ${c.members}<br>🌏 Площадь: ${c.area} км²<br>💸 Подоходный налог: ${c.tax_income}%<br>💸 Налог на добавленную стоимость: ${c.tax_vat}%<br>💸 Имущественный налог: ${c.tax_services}%<br>💸 Налог на казино: ${c.tax_kazino}%`);
     return true;
   },
 
   async гражданство(ctx) {
-    const [targetStr] = ctx.args;
-    const id = parseInt(targetStr);
-    if (!id) return ctx.reply('Необходимо указать название страны, либо её ID.');
-    const c = db.get(`SELECT * FROM countries WHERE id = @id`, { id });
+    const raw = ctx.args.join(' ').trim();
+    if (!raw) return ctx.reply('Необходимо указать название страны, либо её ID.');
+    let c;
+    if (/^\d+$/.test(raw)) {
+      c = db.get(`SELECT * FROM countries WHERE id = @id`, { id: parseInt(raw) });
+    } else {
+      c = db.get(`SELECT * FROM countries WHERE lower(name) = lower(@n) OR lower(short_name) = lower(@n)`, { n: raw });
+    }
     if (!c) return ctx.reply('Страны с таким названием/ID не существует. Используйте !страны для просмотра списка доступных.');
+    const id = c.id;
     const a = db.account(ctx.msg.FromId);
-    if (a.country) db.exec(`UPDATE countries SET members = members - 1 WHERE id = @id`, { id: a.country });
-    db.exec(`UPDATE countries SET members = members + 1 WHERE id = @id`, { id });
+    if (a.country && a.country !== id) db.exec(`UPDATE countries SET members = members - 1 WHERE id = @id`, { id: a.country });
+    if (a.country !== id) db.exec(`UPDATE countries SET members = members + 1 WHERE id = @id`, { id });
     db.setAccount(ctx.msg.FromId, { country: id });
     const names = await api.getNames([c.owner]);
-    await ctx.reply(`🌍 Вы получили гражданство '${c.name}'. В предыдущей стране Вас лишили гражданства.<br>🔱 Президент: ${api.mention(c.owner, names[c.owner] || '—')}<br>🐩 Численность: ${c.members + 1}<br>`);
+    const membersNow = a.country === id ? c.members : c.members + 1;
+    await ctx.reply(`🌍 Вы получили гражданство '${c.name}'. В предыдущей стране Вас лишили гражданства.<br>🔱 Президент: ${api.mention(c.owner, names[c.owner] || '-')}<br>🐩 Численность: ${membersNow}<br>`);
     return true;
   },
 
@@ -645,33 +794,37 @@ const cmds = {
   async выборы(ctx) {
     const a = db.account(ctx.msg.FromId);
     if (!a.country) return ctx.reply("❗ У вас нет государства. Используйте '!гражданство' для вступления в страну.");
-    const candidates = cache.get(`candidates_${a.country}`) || [];
-    if (!candidates.length) return ctx.reply("🤖 В вашей стране нет кандидатов на пост президента.<br><br>Вы можете попробовать себя в роли президента — '!баллотироваться'");
-    const ids = candidates.map(c => c.id);
+    const candidates = db.electionCandidates(a.country);
+    if (!candidates.length) return ctx.reply("🤖 В вашей стране нет кандидатов на пост президента.<br><br>Вы можете попробовать себя в роли президента - '!баллотироваться'");
+    const ids = candidates.map(c => c.user_id);
     const names = await api.getNames(ids);
     let text = '🤵 Кандидаты на пост президента страны:<br><br>';
+    const buttons = [];
     candidates.forEach((c, i) => {
-      text += `${i + 1}. ${api.mention(c.id, names[c.id] || '—')} — ${c.voices} голосов.<br>`;
+      text += `${i + 1}. ${api.mention(c.user_id, names[c.user_id] || '-')} - ${c.votes} голосов.<br>`;
+      if (i < 10) buttons.push({ label: (names[c.user_id] || 'Кандидат').split(' ')[0].slice(0, 12), command: `getpresident id${c.user_id}`, color: 'secondary' });
     });
-    await ctx.reply(text + '<br>Чтобы просмотреть предвыборную кампанию — выберите одного из кандидатов ниже.');
+    const rows = [];
+    for (let i = 0; i < buttons.length; i += 4) rows.push(buttons.slice(i, i + 4));
+    await ctx.reply(text + '<br>Выберите кандидата для просмотра кампании или напишите !голосовать [ID].', rows.length ? { keyboard: api.keyboard(rows) } : {});
     return true;
   },
 
   async getpresident(ctx) {
     const a = db.account(ctx.msg.FromId);
     if (!a.country) return ctx.reply("❗ У вас нет государства. Используйте '!гражданство' для вступления в страну.");
-    const candidates = cache.get(`candidates_${a.country}`) || [];
-    if (!candidates.length) return ctx.reply("🤖 В вашей стране нет кандидатов на пост президента.<br><br>Вы можете попробовать себя в роли президента — '!баллотироваться'");
+    const candidates = db.electionCandidates(a.country);
+    if (!candidates.length) return ctx.reply("🤖 В вашей стране нет кандидатов на пост президента.<br><br>Вы можете попробовать себя в роли президента - '!баллотироваться'");
     const [targetStr] = ctx.args;
     const target = await api.resolveId(targetStr);
     if (!target) return ctx.reply('❗ Не указан ID кандидата в президенты.');
-    const cand = candidates.find(c => c.id === target);
+    const cand = db.electionCandidate(a.country, target);
     if (!cand) return ctx.reply('❗ Выбранный вами кандидат не найден');
     const names = await api.getNames([target]);
-    const country = db.get(`SELECT * FROM countries WHERE id = @id`, { id: a.country });
+    const country = db.country(a.country);
     const kb = api.keyboard([[{ label: 'голосовать', command: `golos id${target}`, color: 'primary' }]]);
     await ctx.reply(
-      `🤴 ${api.mention(target, names[target] || '—')} — кандидат в президенты страны '${country.name}'.<br><br>👀 За него отдали голосов: ${cand.voices} людей.<br>💭 Предвыборная кампания: ${cand.text || 'не указана'}<br>Вы также можете попробовать себя в роли президента — '!баллотироваться'`,
+      `🤴 ${api.mention(target, names[target] || '-')} - кандидат в президенты страны '${country.name}'.<br><br>👀 За него отдали голосов: ${cand.votes} людей.<br>💭 Предвыборная кампания: ${cand.text || 'не указана'}<br>Вы также можете попробовать себя в роли президента - '!баллотироваться'`,
       { keyboard: kb }
     );
     return true;
@@ -684,20 +837,18 @@ const cmds = {
     const target = await api.resolveId(targetStr);
     if (!target) return ctx.reply('❗ Не указан ID кандидата в президенты.');
 
-    const votedKey = `voted_${ctx.msg.FromId}`;
-    if (cache.get(votedKey)) return ctx.reply('Вы уже принимали участие в голосовании!');
-
-    const candidates = cache.get(`candidates_${a.country}`) || [];
-    const cand = candidates.find(c => c.id === target);
+    if (db.electionHasVote(a.country, ctx.msg.FromId)) return ctx.reply('Вы уже принимали участие в голосовании!');
+    const cand = db.electionCandidate(a.country, target);
     if (!cand) return ctx.reply('❗ Выбранный вами кандидат не найден');
 
-    cand.voices = (cand.voices || 0) + 1;
-    cache.set(`candidates_${a.country}`, candidates, 1440);
-    cache.set(votedKey, 1, 1440);
+    db.electionVoteAdd(a.country, ctx.msg.FromId, target);
+    db.exec(`UPDATE elections_candidates SET votes = votes + 1 WHERE country_id = @c AND user_id = @u`, { c: a.country, u: target });
+    const updated = db.electionCandidate(a.country, target);
+    awardAchievement(ctx.msg.FromId, 'voter', ctx.msg.PeerId);
 
     const names = await api.getNames([target]);
-    const country = db.get(`SELECT * FROM countries WHERE id = @id`, { id: a.country });
-    await ctx.reply(`🤴 Вы отдали свой голос за ${api.mention(target, names[target] || '—')} — '${country.name}'.<br><br>👀 За него отдали голосов: ${cand.voices} людей.<br>💭 Предвыборная кампания: ${cand.text || 'не указана'}<br><br>Вы также можете попробовать себя в роли президента — '!баллотироваться'`);
+    const country = db.country(a.country);
+    await ctx.reply(`🤴 Вы отдали свой голос за ${api.mention(target, names[target] || '-')} - '${country.name}'.<br><br>👀 За него отдали голосов: ${updated.votes} людей.<br>💭 Предвыборная кампания: ${updated.text || 'не указана'}<br><br>Вы также можете попробовать себя в роли президента - '!баллотироваться'`);
     return true;
   },
 
@@ -705,18 +856,17 @@ const cmds = {
     const a = db.account(ctx.msg.FromId);
     if (!a.country) return ctx.reply("❗ У вас нет государства. Используйте '!гражданство' для вступления в страну.");
 
-    const candidates = cache.get(`candidates_${a.country}`) || [];
-    if (candidates.find(c => c.id === ctx.msg.FromId)) return ctx.reply('🤖 Вы уже находитесь в списке кандидатов.');
+    if (db.electionCandidate(a.country, ctx.msg.FromId)) return ctx.reply('🤖 Вы уже находитесь в списке кандидатов.');
 
     const text = ctx.args.join(' ');
     if (!text) return ctx.reply('❗ Укажите свою предвыборную кампанию (описание), !баллотироваться [ТЕКСТ]');
 
-    if (a.rubs < 25_000_000) return ctx.reply('❗ Стоимость участия в выборах — 25 миллионов рублей. Однако, на вашем счету недостаточно средств.');
+    if (a.rubs < 25_000_000) return ctx.reply('❗ Стоимость участия в выборах - 25 миллионов рублей. Однако, на вашем счету недостаточно средств.');
     if (a.accept_ls !== 1) return ctx.reply('🌐 Перейдите ко мне на страницу, напишите мне в личные сообщения и попробуйте ещё раз.');
 
     cache.set(`predvibor_${ctx.msg.FromId}`, { id: ctx.msg.FromId, country: a.country, text, voices: 0 }, 5);
     const kb = api.keyboard([[{ label: 'ДА', command: 'ball_two', color: 'negative' }]]);
-    await ctx.reply('🤴 Обратите внимание, стоимость участия в выборах — 25 миллионов рублей.<br><br>Если вы полностью согласны, нажмите на кнопку ниже.', { keyboard: kb });
+    await ctx.reply('🤴 Обратите внимание, стоимость участия в выборах - 25 миллионов рублей.<br><br>Если вы полностью согласны, нажмите на кнопку ниже.', { keyboard: kb });
     return true;
   },
 
@@ -724,26 +874,76 @@ const cmds = {
     const a = db.account(ctx.msg.FromId);
     if (!a.country) return ctx.reply("❗ У вас нет государства. Используйте '!гражданство' для вступления в страну.");
     const saved = cache.get(`predvibor_${ctx.msg.FromId}`);
-    if (!saved || saved.id !== ctx.msg.FromId) return ctx.reply('🤖 Время подтверждения истекло, заполните заявку заново и подтвердите в течение 5 минут.');
-    if (a.rubs < 25_000_000) return ctx.reply('❗ Стоимость участия в выборах — 25 миллионов рублей. Однако, на вашем счету недостаточно средств.');
+    if (!saved || saved.id !== ctx.msg.FromId || saved.country !== a.country) return ctx.reply('🤖 Время подтверждения истекло, заполните заявку заново и подтвердите в течение 5 минут.');
+    if (a.rubs < 25_000_000) return ctx.reply('❗ Стоимость участия в выборах - 25 миллионов рублей. Однако, на вашем счету недостаточно средств.');
+    if (db.electionCandidate(a.country, ctx.msg.FromId)) return ctx.reply('🤖 Вы уже находитесь в списке кандидатов.');
 
-    const candidates = cache.get(`candidates_${a.country}`) || [];
-    if (candidates.find(c => c.id === ctx.msg.FromId)) return ctx.reply('🤖 Вы уже находитесь в списке кандидатов.');
-
-    candidates.push(saved);
-    cache.set(`candidates_${a.country}`, candidates, 1440);
+    db.electionAddCandidate(a.country, ctx.msg.FromId, saved.text);
+    cache.delete(`predvibor_${ctx.msg.FromId}`);
     db.setAccount(ctx.msg.FromId, { rubs: a.rubs - 25_000_000 });
     await ctx.reply('📜 Вы успешно записаны в кандидаты на пост президента.');
+    return true;
+  },
+
+  async итогивыборов(ctx) {
+    const a = db.account(ctx.msg.FromId);
+    if (!a.country) return ctx.reply("❗ У вас нет государства.");
+    const country = db.country(a.country);
+    if (!country) return ctx.reply('Страна не найдена.');
+    if (country.owner !== ctx.msg.FromId && !config.owners.includes(ctx.msg.FromId))
+      return ctx.reply('Завершить выборы может только действующий президент страны.');
+    const candidates = db.electionCandidates(a.country);
+    if (!candidates.length) return ctx.reply('Кандидатов нет.');
+    const best = candidates[0];
+    if (candidates.length > 1 && candidates[1].votes === best.votes)
+      return ctx.reply('Ничья между кандидатами - выборы не могут быть завершены. Проведите дополнительное голосование.');
+    db.setCountry(a.country, { owner: best.user_id });
+    db.electionClear(a.country);
+    awardAchievement(best.user_id, 'president', ctx.msg.PeerId);
+    const names = await api.getNames([best.user_id]);
+    await ctx.reply(`🗳 Выборы завершены! Новый президент страны '${country.name}': ${api.mention(best.user_id, names[best.user_id] || 'Пользователь')} (${best.votes} голосов).`);
+    return true;
+  },
+
+  // ============ КАЗНА / НАЛОГИ ============
+  async казна(ctx) {
+    const a = db.account(ctx.msg.FromId);
+    if (!a.country) return ctx.reply('У вас нет гражданства.');
+    const c = db.country(a.country);
+    if (!c) return ctx.reply('Страна не найдена.');
+    const sub = (ctx.args[0] || '').toLowerCase();
+    if (['снять', 'вывести', 'take'].includes(sub)) {
+      if (c.owner !== ctx.msg.FromId && !config.owners.includes(ctx.msg.FromId))
+        return ctx.reply('Снять деньги из казны может только президент страны.');
+      const amount = parseMoney(ctx.args[1]);
+      if (amount <= 0) return ctx.reply('Укажите сумму. Пример: !казна снять 1000');
+      if (amount > c.rubles) return ctx.reply('В казне недостаточно средств: ' + formatMoney(c.rubles));
+      db.exec(`UPDATE countries SET rubles = rubles - @s WHERE id = @id`, { s: amount, id: c.id });
+      db.setAccount(ctx.msg.FromId, { rubs: a.rubs + amount });
+      return ctx.reply(`🏛 Из казны снято ${formatMoney(amount)}. Остаток: ${formatMoney(c.rubles - amount)}`);
+    }
+    await ctx.reply(
+      `🏛 Казна страны '${c.name}': ${formatMoney(c.rubles)}<br>` +
+      `Налоги: подоходный ${c.tax_income}%, НДС ${c.tax_vat}%, услуги ${c.tax_services}%, казино ${c.tax_kazino}%<br>` +
+      `Последний сбор налогов: ${c.date_tax ? formatDate(c.date_tax) : '-'}<br>` +
+      `Снять президенту: !казна снять [сумма]`
+    );
     return true;
   },
 };
 
 async function profileCmd(ctx) {
-  const target = ctx.msg.ReplyMessage?.from_id || (ctx.args[0] ? await api.resolveId(ctx.args[0]) : ctx.msg.FromId);
+  let target = ctx.msg.ReplyMessage?.from_id;
+  if (!target) {
+    if (ctx.args[0]) {
+      target = await api.resolveId(ctx.args[0]);
+      if (!target) return ctx.reply('Пользователь не найден.');
+    } else target = ctx.msg.FromId;
+  }
   const a = db.account(target);
   const names = await api.getNames([target]);
   const nick = names[target] || 'Пользователь';
-  const country = a.country ? (db.get(`SELECT name FROM countries WHERE id = @id`, { id: a.country })?.name || '—') : 'без гражданства';
+  const country = a.country ? (db.get(`SELECT name FROM countries WHERE id = @id`, { id: a.country })?.name || '-') : 'без гражданства';
   const slaveAccount = db.get(`SELECT * FROM slaves WHERE user_id = @u`, { u: target });
   const slaves = db.all(`SELECT COUNT(*) as c FROM slaves WHERE owner = @o`, { o: target })[0]?.c || 0;
 
@@ -773,11 +973,19 @@ export async function handle(ctx) {
     топ: cmds.топ, top: cmds.топ,
     топруб: cmds.топруб, toprub: cmds.топруб,
     shop: cmds.shop, property: cmds.property,
+    продатьимущество: cmds.продатьимущество, sellprop: cmds.продатьимущество,
+    sellproperty: cmds.продатьимущество, продатьимущ: cmds.продатьимущество,
+    банк: cmds.банк, bank: cmds.банк,
+    ежедневка: cmds.ежедневка, ежедневныйквест: cmds.ежедневка,
+    daily: cmds.ежедневка, dailyquest: cmds.ежедневка,
+    достижения: cmds.достижения, achievements: cmds.достижения, ачивки: cmds.достижения,
+    итогивыборов: cmds.итогивыборов, finish_elections: cmds.итогивыборов, elections_finish: cmds.итогивыборов,
+    казна: cmds.казна, treasury: cmds.казна,
     брак: cmds.брак, marry: cmds.брак,
     acceptmarry: cmds.acceptmarry,
     delmarry: cmds.delmarry,
     divorce: cmds.divorce, развод: cmds.divorce,
-    браки: cmds.браки,
+    браки: cmds.браки, marrylist: cmds.браки,
     рабы: cmds.рабы, slaves: cmds.рабы,
     buyslave: cmds.buyslave, купитьраба: cmds.buyslave,
     sellslave: cmds.sellslave, продать: cmds.sellslave,
@@ -788,15 +996,21 @@ export async function handle(ctx) {
     armourslave: cmds.armourslave, цепи: cmds.armourslave,
     transfer: cmds.transfer, обмен: cmds.transfer,
     transfertwo: cmds.transfertwo,
-    страна: cmds.страна, country: cmds.страна,
+    страна: cmds.страна, country: cmds.страна, mycountry: cmds.страна,
     гражданство: cmds.гражданство, setcountry: cmds.гражданство,
     страны: cmds.страны, countries: cmds.страны,
-    выборы: cmds.выборы, голосовать: cmds.выборы,
+    выборы: cmds.выборы, голосовать: cmds.выборы, golosovat: cmds.выборы,
+    проголосовать: cmds.выборы, кандидаты: cmds.выборы, президенты: cmds.выборы,
     getpresident: cmds.getpresident,
     golos: cmds.golos,
     баллотироваться: cmds.баллотироваться, ballotyri: cmds.баллотироваться,
     ball_two: cmds.ball_two,
   };
-  if (map[ctx.command]) return map[ctx.command](ctx);
+  if (map[ctx.command]) {
+    const peer = db.peer(ctx.msg.PeerId);
+    if (peer.set_games === 0) return true;
+    await map[ctx.command](ctx);
+    return true;
+  }
   return false;
 }

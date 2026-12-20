@@ -1,6 +1,26 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+// Загрузка переменных окружения из .env (без внешних зависимостей)
+try {
+  const envPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '.env');
+  if (fs.existsSync(envPath)) {
+    for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+      if (!m) continue;
+      let val = m[2].trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (process.env[m[1]] === undefined) process.env[m[1]] = val;
+    }
+  }
+} catch {}
+
 export const config = {
   // Токен группы (Управление → Работа с API → Создать ключ)
-  token: process.env.VK_TOKEN || 'vk1.a.8MCKXKSpMDQc0sqMd2ndXVTOJBpXGKz9I_KwDaLlADwjN2MH8b4z5Plv8Y2IVfB7r0mtRC_c6nfS3LQLWeX2YCc4a5wkeQY0cU24y7DtcciTcAtT5CNrfOHqPt2ve-GInKmToqHT0jMTDLdRezVmwlXLHKCnVsliu024WFH4NfV0MLXr20Q-NOVYTPvpj0Izjlr7ctMmPex7ifHN4ml7vQ',
+  token: process.env.VK_TOKEN || '',
 
   // ID группы (без минуса)
   groupId: Number(process.env.VK_GROUP_ID) || 236827296,
@@ -18,7 +38,7 @@ export const config = {
   prefixes: ['!', '/', '+', '-'],
 
   // БД
-  dbPath: './bot.db',
+  dbPath: process.env.DATABASE_PATH || './bot.db',
 
   // LongPoll
   lpWait: 25,
@@ -33,7 +53,7 @@ export const config = {
   rateRating: 1_000,
 
   // Пользовательский токен для команд, требующих VK API от имени пользователя
-  // (например, /stickers — gifts.getCatalog). Оставь пустым, если не нужно.
+  // (например, /stickers - gifts.getCatalog). Оставь пустым, если не нужно.
   tokenUser: process.env.VK_USER_TOKEN || '',
   tokenUserId: Number(process.env.VK_USER_ID) || 0,
 

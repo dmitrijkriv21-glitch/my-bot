@@ -7,16 +7,25 @@ export class LongPoll {
     this.server = null;
     this.key = null;
     this.ts = null;
+    this.lastOk = Date.now();
   }
 
   async init() {
-    const res = await call('groups.getLongPollServer', { group_id: config.groupId });
+    const res = await call('groups.getLongPollServer', { group_id: config.groupId, lp_version: 3 });
     if (!res) return false;
     this.server = res.server;
     this.key = res.key;
     this.ts = res.ts;
+    this.lastOk = Date.now();
     console.log('[LP] Инициализирован');
     return true;
+  }
+
+  async healthCheck() {
+    if (Date.now() - this.lastOk < 120_000) return;
+    console.warn('[LP] Нет успешных опросов более 2 минут - переинициализация');
+    const ok = await this.init();
+    if (!ok) console.error('[LP] Health-check: не удалось переинициализировать LongPoll');
   }
 
   async poll() {
@@ -31,6 +40,7 @@ export class LongPoll {
         return [];
       }
       this.ts = data.ts;
+      this.lastOk = Date.now();
       return data.updates || [];
     } catch (e) {
       console.error('[LP]', e.message);

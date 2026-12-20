@@ -8,7 +8,11 @@ export function toSqlDate(d = new Date()) {
 
 export function nowStr() { return toSqlDate(new Date()); }
 export function nowUnix() { return Math.floor(Date.now() / 1000); }
-export function parseSqlDate(s) { return s ? new Date(s.replace(' ', 'T')) : null; }
+export function parseSqlDate(s) {
+  if (!s) return null;
+  if (s instanceof Date) return s;
+  return new Date(String(s).replace(' ', 'T'));
+}
 export function addMinutes(n) { return toSqlDate(new Date(Date.now() + n * 60_000)); }
 export function addDays(n) { return toSqlDate(new Date(Date.now() + n * 86400_000)); }
 export function addMonths(n) {
@@ -20,19 +24,20 @@ export function addMonths(n) {
 // Формат даты "01.01.2024 12:00"
 export function formatDate(s) {
   const d = parseSqlDate(s);
-  if (!d) return '—';
+  if (!d || isNaN(d.getTime())) return '-';
   const p = n => String(n).padStart(2, '0');
   return `${p(d.getDate())}.${p(d.getMonth()+1)}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 // Эмодзи
+const EMOJI_RE = /\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|[\u{1F3FB}-\u{1F3FF}])*/gu;
 export function emojiCount(text) {
   if (!text) return 0;
-  const m = text.match(/\p{Cs}/gu);
+  const m = text.match(EMOJI_RE);
   return m ? m.length : 0;
 }
 export function emojiClear(text) {
-  return (text || '').replace(/\p{Cs}/gu, '');
+  return (text || '').replace(EMOJI_RE, '').replace(/\uFE0F/g, '').replace(/\s+/g, ' ').trim();
 }
 
 // Похожесть
@@ -61,7 +66,7 @@ export function formatDoll(n) {
 // Разбор суммы ("5к", "1.5kk" и т.п.)
 export function parseMoney(str) {
   if (!str) return 0;
-  str = String(str).toLowerCase().trim().replace(/\s/g, '');
+  str = String(str).toLowerCase().trim().replace(/\s/g, '').replace(',', '.');
   const suffixMap = {
     'трлн': 1e12, 'триллион': 1e12,
     'млрд': 1e9, 'миллиард': 1e9, 'миллиардов': 1e9, 'миллиарда': 1e9,
