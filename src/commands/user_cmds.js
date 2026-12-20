@@ -5,7 +5,7 @@ import { commandsCheck, getArguments, nickUrl, splitTarget } from '../core/cmdCh
 import { emojiCount, emojiClear, nowStr, parseSqlDate, formatDate, addDays } from '../core/utils.js';
 import { CommandsHelp } from '../data/commandsList.js';
 import { cache } from '../core/cache.js';
-import { getStaffInfo, isSysAdmin } from '../data/staffRoles.js';
+import { getStaffInfo } from '../data/staffRoles.js';
 
 const HELP_SECTIONS = {
   mod: {
@@ -51,24 +51,32 @@ function buildStaffHelp(userId) {
     current = `${info.name} (уровень ${info.level})`;
   }
 
-  return '👑 Системная справка<br><br>' +
+  return '👑 Персонал: команды по уровням<br><br>' +
     `Ваш уровень: ${current}<br><br>` +
-    '📌 Уровень 70 - Заместитель Директора:<br>' +
-    '/sysban, /sysunban, /sysinfo - блокировки и информация<br>' +
-    '/sysrole, /gsysrole - системные роли в беседе / объединении<br>' +
-    '/sysadmins (/stafflist, /состав), /staffrole - список сотрудников и должность<br>' +
-    '/agent, /sys_give - агенты поддержки и их права<br>' +
-    '/reports, /getreport, /getdialog, /openreport, /closereport, /answer, /banreport, /unbanreport - тикеты<br>' +
-    '/giverub (/givemoney), /giveeuro, /givevip - выдача денег и VIP<br>' +
-    '/spam (/рассылка) - рассылка по беседам<br>' +
-    '/quest, /work, /sys_work, /closepeer, /closecomm, /closequest, /infoquest - квесты<br>' +
-    '/getinvite, /getbotstats, /stickers - сервис<br><br>' +
-    '📌 Уровень 80 - Директор (дополнительно):<br>' +
+    '🔹 10 - Агент Поддержки:<br>' +
+    '/reports, /getreport, /getdialog, /sysadmins, /sponsors - просмотр тикетов и сотрудников<br>' +
+    '/openreport, /closereport, /answer - работа с тикетами<br><br>' +
+    '🔹 20 - Старший Агент Поддержки (дополнительно):<br>' +
+    '/banreport - запрет отправки тикетов<br><br>' +
+    '🔹 30 - Заместитель Куратора Агентов (дополнительно):<br>' +
+    '/sysban - блокировка пользователя ботом<br><br>' +
+    '🔹 40 - Куратор Агентов Поддержки (дополнительно):<br>' +
+    '/sysunban - разблокировка бота<br>' +
+    '/giverub (/givemoney), /giveeuro - выдача денег<br><br>' +
+    '🔹 50 - Заместитель Руководителя (дополнительно):<br>' +
+    '/givevip, /getinvite, /stickers - VIP и сервис<br><br>' +
+    '🔹 60 - Руководитель (дополнительно):<br>' +
+    '/sysinfo, /agent, /sys_give, /unbanreport<br>' +
+    '/spam (/рассылка), /getbotstats<br>' +
+    '/quest, /work, /sys_work, /closepeer, /closecomm, /closequest, /infoquest - квесты<br><br>' +
+    '🔹 70 - Заместитель Директора (дополнительно):<br>' +
+    '/sysrole, /gsysrole - системные роли в беседе / объединении<br><br>' +
+    '🔹 80 - Директор (дополнительно):<br>' +
     '/setstaff [ID] [роль], /removestaff [ID] - назначение и снятие должностей<br>' +
     '/giveagent, /givesenior, /givedepcurator, /givecurator, /givedephead, /givehead, /givedepdirector - выдача должностей ниже 80<br><br>' +
-    '📌 Уровень 90 - Генеральный Директор (дополнительно):<br>' +
+    '🔹 90 - Генеральный Директор (дополнительно):<br>' +
     '/givedirector [ID] - выдача должности Директора<br><br>' +
-    '📌 Только владелец бота:<br>' +
+    '👑 Только владелец бота:<br>' +
     '/giveceo [ID], /check [ID], /uncheck [ID], /async [ID|-1], /settoken [токен]';
 }
 
@@ -78,7 +86,8 @@ const cmds = {
     if (sub === 'cat' || sub === 'раздел') {
       const key = (ctx.args[1] || '').toLowerCase();
       if (key === 'staff') {
-        if (!isSysAdmin(ctx.msg.FromId, config.owners)) return ctx.reply('Нет доступа.');
+        const isStaff = config.owners.includes(ctx.msg.FromId) || !!db.admin(ctx.msg.FromId);
+        if (!isStaff) return ctx.reply('Нет доступа.');
         return ctx.reply(buildStaffHelp(ctx.msg.FromId));
       }
       const sec = HELP_SECTIONS[key];
