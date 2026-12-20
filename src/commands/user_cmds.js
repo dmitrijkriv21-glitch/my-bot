@@ -5,6 +5,7 @@ import { commandsCheck, getArguments, nickUrl, splitTarget } from '../core/cmdCh
 import { emojiCount, emojiClear, nowStr, parseSqlDate, formatDate, addDays } from '../core/utils.js';
 import { CommandsHelp } from '../data/commandsList.js';
 import { cache } from '../core/cache.js';
+import { getStaffInfo, isSysAdmin } from '../data/staffRoles.js';
 
 const HELP_SECTIONS = {
   mod: {
@@ -37,31 +38,49 @@ const HELP_SECTIONS = {
   tickets: {
     title: '🎫 Тикеты и поддержка',
     text: '!report [#категория] [текст] - создать тикет или дополнить открытый<br>' +
-      'Вложения (фото, документы) сохраняются и пересылаются администратору<br>' +
-      'Для персонала: !reports, !getreport [ID], !getdialog [ID], !openreport, !closereport, !answer, !markrep'
-  },
-  utils: {
-    title: '⚙ Утилиты',
-    text: '!help - это меню, !ping, !staff, !stats, !chatinfo, !online<br>' +
-      '!getnick, !setnick, !removenick, !nicknames [стр.], !nonames, !checknicks<br>' +
-      '!logs [ID] [стр.], !getdel [ID], !reg, !rules, !zov, !notmention<br>' +
-      '!вопрос [ID] [текст], !ответить, !вопросы, !checkban'
-  },
-  staff: {
-    title: '👑 Персоналу и владельцам',
-    text: '!setup, !setsettings, !unity, !unites, !addunity, !editunity<br>' +
-      '!owner, !addowner, !wipe, !whitelistlinks, !addlink, !removelink<br>' +
-      '!sync, !async [ID|-1], !games, !mentions, !peertoken, !stickers<br>' +
-      '!sysinfo, !sysban, !sysunban, !sysadmins, !setstaff, !sysrole<br>' +
-      '!filteradd и др. настройки - через /settings'
+      '!markrep [ID тикета] [0-5] - оценить закрытый тикет<br>' +
+      'Вложения (фото, документы) сохраняются и пересылаются администратору'
   }
 };
+
+function buildStaffHelp(userId) {
+  let current = 'Владелец бота';
+  if (!config.owners.includes(userId)) {
+    const adm = db.admin(userId);
+    const info = getStaffInfo(adm?.staff_role);
+    current = `${info.name} (уровень ${info.level})`;
+  }
+
+  return '👑 Системная справка<br><br>' +
+    `Ваш уровень: ${current}<br><br>` +
+    '📌 Уровень 70 - Заместитель Директора:<br>' +
+    '/sysban, /sysunban, /sysinfo - блокировки и информация<br>' +
+    '/sysrole, /gsysrole - системные роли в беседе / объединении<br>' +
+    '/sysadmins (/stafflist, /состав), /staffrole - список сотрудников и должность<br>' +
+    '/agent, /sys_give - агенты поддержки и их права<br>' +
+    '/reports, /getreport, /getdialog, /openreport, /closereport, /answer, /banreport, /unbanreport - тикеты<br>' +
+    '/giverub (/givemoney), /giveeuro, /givevip - выдача денег и VIP<br>' +
+    '/spam (/рассылка) - рассылка по беседам<br>' +
+    '/quest, /work, /sys_work, /closepeer, /closecomm, /closequest, /infoquest - квесты<br>' +
+    '/getinvite, /getbotstats, /stickers - сервис<br><br>' +
+    '📌 Уровень 80 - Директор (дополнительно):<br>' +
+    '/setstaff [ID] [роль], /removestaff [ID] - назначение и снятие должностей<br>' +
+    '/giveagent, /givesenior, /givedepcurator, /givecurator, /givedephead, /givehead, /givedepdirector - выдача должностей ниже 80<br><br>' +
+    '📌 Уровень 90 - Генеральный Директор (дополнительно):<br>' +
+    '/givedirector [ID] - выдача должности Директора<br><br>' +
+    '📌 Только владелец бота:<br>' +
+    '/giveceo [ID], /check [ID], /uncheck [ID], /async [ID|-1], /settoken [токен]';
+}
 
 const cmds = {
   async help(ctx) {
     const sub = (ctx.args[0] || '').toLowerCase();
     if (sub === 'cat' || sub === 'раздел') {
       const key = (ctx.args[1] || '').toLowerCase();
+      if (key === 'staff') {
+        if (!isSysAdmin(ctx.msg.FromId, config.owners)) return ctx.reply('Нет доступа.');
+        return ctx.reply(buildStaffHelp(ctx.msg.FromId));
+      }
       const sec = HELP_SECTIONS[key];
       if (!sec) return ctx.reply('Раздел не найден.');
       return ctx.reply(`${sec.title}<br><br>${sec.text}`);
@@ -69,7 +88,7 @@ const cmds = {
     const rows = [
       [{ label: '🛡 Модерация', command: 'help cat mod', color: 'secondary' }, { label: '🎮 Игры', command: 'help cat games', color: 'secondary' }],
       [{ label: '💰 Экономика', command: 'help cat econ', color: 'secondary' }, { label: '🎫 Тикеты', command: 'help cat tickets', color: 'secondary' }],
-      [{ label: '⚙ Утилиты', command: 'help cat utils', color: 'secondary' }, { label: '👑 Персонал', command: 'help cat staff', color: 'secondary' }]
+      [{ label: '👑 Персонал', command: 'help cat staff', color: 'secondary' }]
     ];
     await ctx.reply('📚 Справка по разделам. Выберите категорию:', { keyboard: api.keyboard(rows) });
     return true;
