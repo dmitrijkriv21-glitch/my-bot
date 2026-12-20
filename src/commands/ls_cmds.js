@@ -171,6 +171,7 @@ export async function handleLS(msg) {
     stickers: cmdStickers,
 
     // ── Системные роли в беседе ────────────────────────
+    ahelp: cmdAhelp,
     sysrole: cmdSysrole,
     gsysrole: cmdGsysrole,
   };
@@ -1332,6 +1333,41 @@ async function cmdAsync(ctx) {
 }
 
 // ================ СИСТЕМНЫЕ РОЛИ В БЕСЕДЕ ================
+async function cmdAhelp(ctx) {
+  if (!isSysAdmin(ctx.msg.FromId)) return ctx.reply('Нет доступа.');
+
+  let current = 'Владелец бота';
+  if (!isOwner(ctx.msg.FromId)) {
+    const adm = db.admin(ctx.msg.FromId);
+    const info = getStaffInfo(adm?.staff_role);
+    current = `${info.name} (уровень ${info.level})`;
+  }
+
+  const text =
+    '👑 Системная справка<br><br>' +
+    `Ваш уровень: ${current}<br><br>` +
+    '📌 Уровень 70 - Заместитель Директора:<br>' +
+    '/sysban, /sysunban, /sysinfo - блокировки и информация<br>' +
+    '/sysrole, /gsysrole - системные роли в беседе / объединении<br>' +
+    '/sysadmins (/stafflist, /состав), /staffrole - список сотрудников и должность<br>' +
+    '/agent, /sys_give - агенты поддержки и их права<br>' +
+    '/reports, /getreport, /getdialog, /openreport, /closereport, /answer, /banreport, /unbanreport - тикеты<br>' +
+    '/giverub (/givemoney), /giveeuro, /givevip - выдача денег и VIP<br>' +
+    '/spam (/рассылка) - рассылка по беседам<br>' +
+    '/quest, /work, /sys_work, /closepeer, /closecomm, /closequest, /infoquest - квесты<br>' +
+    '/getinvite, /getbotstats, /stickers - сервис<br><br>' +
+    '📌 Уровень 80 - Директор (дополнительно):<br>' +
+    '/setstaff [ID] [роль], /removestaff [ID] - назначение и снятие должностей<br>' +
+    '/giveagent, /givesenior, /givedepcurator, /givecurator, /givedephead, /givehead, /givedepdirector - выдача должностей ниже 80<br><br>' +
+    '📌 Уровень 90 - Генеральный Директор (дополнительно):<br>' +
+    '/givedirector [ID] - выдача должности Директора<br><br>' +
+    '📌 Только владелец бота:<br>' +
+    '/giveceo [ID], /check [ID], /uncheck [ID], /async [ID|-1], /settoken [токен]';
+
+  await ctx.reply(text);
+  return true;
+}
+
 async function cmdSysrole(ctx) {
   if (!isSysAdmin(ctx.msg.FromId))
     return ctx.reply('Нет доступа.');
