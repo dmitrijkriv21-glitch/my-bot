@@ -32,4 +32,5 @@ build/
 
 # Локальные служебные файлы
 .gigatool/
+.multitool/
 log*.txt
