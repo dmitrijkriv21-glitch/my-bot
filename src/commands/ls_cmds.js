@@ -907,16 +907,43 @@ async function cmdSetToken(ctx) {
 
 async function cmdSpam(ctx) {
   if (!hasAccess(ctx.msg.FromId, 'access_spam')) return ctx.reply('Нет доступа.');
-  const text = ctx.args.join(' ');
+  const rawText = (ctx.msg.Text || '').slice(1).trim().replace(/^\S+\s*/, '');
+  const text = rawText || ctx.args.join(' ');
   if (!text) return ctx.reply('Укажите текст для рассылки.');
+
   const peers = db.all(`SELECT peer_id FROM peers WHERE active = 1`);
-  let count = 0;
+  if (!peers.length) return ctx.reply('Нет активных бесед для рассылки.');
+
+  let sent = 0;
+  const failed = [];
   for (const p of peers) {
-    await api.sendMessage(p.peer_id, text).catch(()=>{});
-    count++;
-    if (count % 50 === 0) await new Promise(r => setTimeout(r, 1000));
+    let delivered = false;
+    let lastCode = null;
+    for (let attempt = 0; attempt < 3 && !delivered; attempt++) {
+      const res = await api.callRaw('messages.send', {
+        peer_id: p.peer_id,
+        message: text,
+        random_id: Math.floor(Math.random() * 2e9),
+        disable_mentions: 1
+      });
+      if (res && !res.error) { delivered = true; break; }
+      lastCode = res?.error?.error_code ?? 'network';
+      if (lastCode === 6 || lastCode === 10 || lastCode === -1) {
+        await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
+        continue;
+      }
+      break;
+    }
+    if (delivered) sent++;
+    else failed.push(`${p.peer_id} (код ${lastCode})`);
+    await new Promise(r => setTimeout(r, 100));
   }
-  await ctx.reply(`Оповещения были успешно отправлены во все беседы.<br>Всего отправлено в '${count}' бесед`);
+
+  let reply = `Рассылка завершена.<br>Отправлено: ${sent}<br>Не доставлено: ${failed.length}`;
+  if (failed.length) {
+    reply += `<br><br>Ошибки: ${failed.slice(0, 10).join(', ')}${failed.length > 10 ? ' ...' : ''}`;
+  }
+  await ctx.reply(reply);
 }
 
 async function cmdCheck(ctx) {

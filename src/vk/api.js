@@ -7,7 +7,7 @@ const http = axios.create({ baseURL: 'https://api.vk.com/method/', timeout: 3000
 const SILENT_ERRORS = new Set([6, 9]);
 const SILENT_METHODS = new Set(['messages.send', 'messages.sendMessageEventAnswer']);
 
-export async function call(method, params = {}) {
+export async function callRaw(method, params = {}) {
   try {
     const { access_token, ...rest } = params;
     const { data } = await http.post(method, new URLSearchParams({
@@ -15,18 +15,22 @@ export async function call(method, params = {}) {
       access_token: access_token || config.token,
       v: API_VERSION
     }));
-    if (data.error) {
-      const code = data.error.error_code;
-      if (!SILENT_ERRORS.has(code) && !SILENT_METHODS.has(method)) {
-        console.error(`[VK ${method}] ${data.error.error_msg}`);
-      }
-      return null;
-    }
-    return data.response;
+    return data;
   } catch (e) {
-    console.error(`[VK ${method} EXC]`, e.message);
+    return { error: { error_code: -1, error_msg: e.message } };
+  }
+}
+
+export async function call(method, params = {}) {
+  const data = await callRaw(method, params);
+  if (data?.error) {
+    const code = data.error.error_code;
+    if (!SILENT_ERRORS.has(code) && !SILENT_METHODS.has(method)) {
+      console.error(`[VK ${method}] ${data.error.error_msg}`);
+    }
     return null;
   }
+  return data?.response;
 }
 
 function buildReplyForward(peerId, replyTo) {
